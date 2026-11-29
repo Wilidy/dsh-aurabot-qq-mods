@@ -17,6 +17,9 @@ return function MemoryGradePanel({ toast }) {
   const [editText, setEditText] = React.useState('')
   const [editTags, setEditTags] = React.useState('')
   const [editCls, setEditCls] = React.useState('')
+  // 2026-11-29 加：对标插件总库的对账删除
+  const [recon, setRecon] = React.useState(null)
+  const [reconBusy, setReconBusy] = React.useState('')
 
   const load = () => {
     call('/inbox/stats').then(setStats).catch(() => setStats(null))
@@ -150,6 +153,22 @@ return function MemoryGradePanel({ toast }) {
       toast(e.message, 'err')
     }
     setBusy('')
+  }
+
+  // 2026-11-29 加：对账删除，dry 只预览、apply 才真删
+  const runRecon = async (apply) => {
+    if (apply && !window.confirm('真删？只会清「插件已没有 + 聊天来源 + 已下架」的条目，删前会写归档。确定继续？')) return
+    setReconBusy(apply ? 'apply' : 'dry')
+    try {
+      const r = await call('/reconcile/run' + (apply ? '?apply=1' : '?dry=1'))
+      setRecon(r)
+      if (!r.ok) toast(r.message || '对账出错', 'err')
+      else if (apply) toast(r.removed ? ('清了 ' + r.removed + ' 条，已归档' + (r.archive ? '：' + r.archive.split(/[\\/]/).pop() : '')) : '没有可清的', 'ok')
+      else toast('能清 ' + r.matches + ' 条', 'ok')
+    } catch (e) {
+      toast(e.message, 'err')
+    }
+    setReconBusy('')
   }
 
   // 2026-11-24 修：/inbox/stats 返回的字段是 total 和 undone，原来这里找 pending，
@@ -330,6 +349,29 @@ return function MemoryGradePanel({ toast }) {
               : h('div', { className: 'ab-muted' }, '模块没接管到插件的写入入口。可能插件版本变了，或者模块没启动。'),
             h('div', { className: 'ab-muted', style: { marginTop: 4 } },
               '想在设置里关掉：找到「写库前自动盖章」开关。'))),
+
+    // ---- 对标插件总库的对账删除（2026-11-29 加）----
+    h(FoldCard, {
+      id: 'reconcile',
+      title: '对账清理',
+      desc: '清掉插件库里已经没有、又已下架的聊天记忆。自驱数据不碰。',
+    },
+      h('div', { className: 'ab-small', style: { lineHeight: 1.8 } },
+        h('div', { className: 'ab-muted', style: { marginBottom: 8 } },
+          '规则：只清「插件已没有 + 聊天来源(session) + 带下架标记(invalidAt/archivedAt)」的，置顶和自驱数据一律不碰。删前整条写进 dropped-*.jsonl 归档，能恢复。不挂定时，只有手动点才删。'),
+        h('div', { className: 'ab-flex', style: { gap: 8, flexWrap: 'wrap' } },
+          h(ui.Btn, { small: true, onClick: () => runRecon(false), disabled: reconBusy !== '' },
+            reconBusy === 'dry' ? '查着呢…' : '检查能清哪些'),
+          h(ui.Btn, { small: true, onClick: () => runRecon(true), disabled: reconBusy !== '' },
+            reconBusy === 'apply' ? '清理中…' : '执行清理')),
+        recon
+          ? h('div', { className: 'ab-muted', style: { marginTop: 8 } },
+              recon.ok
+                ? (recon.dry
+                    ? '能清 ' + recon.matches + ' 条（只是预览，没动库）'
+                    : '清了 ' + recon.removed + ' 条' + (recon.archive ? '，归档 ' + recon.archive.split(/[\\/]/).pop() : ''))
+                : '出错：' + (recon.message || '未知'))
+          : null)),
 
     // ---- 判定规则速查 ----
     h(FoldCard, {
