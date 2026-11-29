@@ -1690,11 +1690,12 @@ api.on('prompt', (content, info) => {
 
     // 手动接口：面板或脚本想立刻消化一次，就调它。带 dry=1 只看不写。
     api.route('/inbox/absorb', async (req) => {
-      // 2026-11-27 修：消化是模块内部提炼记忆（跟定时器走同一条 absorbInbox），
-      // 不是「面板手动改某一条」，风险等级不同。1.2.x 上不该挡它，
-      // 否则面板「现在消化一次」会报错，而定时消化却照常跑，前后矛盾。
       const q = api.core?.http?.query?.(req) || {}
       const dry = String(q.dry || '') === '1'
+      // 2026-11-29 修（review B）：absorb 也是写记忆库（走 absorbInbox），
+      // 和 /mem/update、/profiles/clean、/sync/run 同属写接口，1.2.x 上只允许 dry。
+      // 统一边界，不留「外部 HTTP 也能触发写入」的口子；面板真消化在 1.3.x 照常可用。
+      if (!supportsRouteAccess && !dry) return writeBlocked()
       const memory = api.lazy?.('memory')
       if (!inbox) return { ok: false, message: '收件箱没开' }
       if (!dry && (!memory || typeof memory.add !== 'function')) {
