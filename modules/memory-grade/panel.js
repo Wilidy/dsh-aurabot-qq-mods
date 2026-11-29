@@ -361,7 +361,7 @@ return function MemoryGradePanel({ toast }) {
           '规则：只清「插件已没有 + 聊天来源(session) + 带下架标记(invalidAt/archivedAt)」的，置顶和自驱数据一律不碰。删前整条写进 dropped-*.jsonl 归档，能恢复。不挂定时，只有手动点才删。'),
         h('div', { className: 'ab-flex', style: { gap: 8, flexWrap: 'wrap' } },
           h(ui.Btn, { small: true, onClick: () => runRecon(false), disabled: reconBusy !== '' },
-            reconBusy === 'dry' ? '查着呢…' : '检查能清哪些'),
+            reconBusy === 'dry' ? '查着呢…' : '检查能清哪些（只预览）'),
           h(ui.Btn, { small: true, onClick: () => runRecon(true), disabled: reconBusy !== '' },
             reconBusy === 'apply' ? '清理中…' : '执行清理')),
         recon
