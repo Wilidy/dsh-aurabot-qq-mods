@@ -162,6 +162,85 @@ test('存储：list 能分页和按密级筛', { skip: !canSqlite && 'sqlite 不
   }
 })
 
+// ---------- reload（issue #357：外部直接 INSERT 后让内存看见）----------
+const { DatabaseSync: TestDB } = await import('node:sqlite').catch(() => ({ DatabaseSync: null }))
+
+function rawInsert(file, id, obj) {
+  const db = new TestDB(file)
+  db.prepare('INSERT INTO items (id, json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json')
+    .run(id, JSON.stringify(obj))
+  db.close()
+}
+function rawRead(file, id) {
+  const db = new TestDB(file)
+  const row = db.prepare('SELECT json FROM items WHERE id = ?').get(id)
+  db.close()
+  return row ? JSON.parse(row.json) : null
+}
+
+test('reload：外部直接写库后 list 能看见', { skip: !canSqlite || !TestDB && 'sqlite 不可用' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mg-test-'))
+  try {
+    const store = openStoreSqlite(dir)
+    store.add('原有的一条', { tags: [] })
+    // 绕过 store，直接往磁盘插一条
+    rawInsert(store.file, 'external-1', {
+      id: 'external-1', text: '外部写进来的', about: '', tags: [], importance: 0.5,
+      source: 'event', chatId: '', at: Date.now(), cls: 'public',
+    })
+    assert.equal(store.get('external-1'), null, 'reload 前内存里没有')
+    const r = store.reload()
+    assert.equal(r.ok, true)
+    assert.ok(store.get('external-1'), 'reload 后要能取到')
+    assert.equal(store.search('外部写进来').length >= 1, true, 'reload 后要能搜到')
+    store.close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('reload：无 cls 的镜像条目补 internal 且落盘', { skip: !canSqlite || !TestDB && 'sqlite 不可用' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mg-test-'))
+  try {
+    const store = openStoreSqlite(dir)
+    // 故意不写 cls（模拟插件库同步过来的镜像条目）
+    rawInsert(store.file, 'nocls-1', {
+      id: 'nocls-1', text: '没密级的镜像条目', about: '', tags: [], importance: 0.5,
+      source: 'event', chatId: '', at: Date.now(),
+    })
+    const r = store.reload()
+    assert.equal(r.ok, true)
+    assert.equal(r.fixedCls, 1, '补了一条')
+    assert.equal(store.get('nocls-1').cls, 'internal', '内存里补成 internal')
+    // 关键：磁盘行也要有 cls，不能只停内存
+    const onDisk = rawRead(store.file, 'nocls-1')
+    assert.equal(onDisk.cls, 'internal', '磁盘行也要落盘补上 cls')
+    store.close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('reload：再 save 不重复重写已落盘的行', { skip: !canSqlite || !TestDB && 'sqlite 不可用' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mg-test-'))
+  try {
+    const store = openStoreSqlite(dir)
+    rawInsert(store.file, 'nocls-2', {
+      id: 'nocls-2', text: '补密级后要稳住', about: '', tags: [], importance: 0.5,
+      source: 'event', chatId: '', at: Date.now(),
+    })
+    store.reload()
+    // reload 之后正常写入别的东西，触发一次 save；原来那条不能丢、cls 不能退化
+    store.add('新写的一条', { tags: [] })
+    store.flush()
+    assert.equal(store.get('nocls-2').cls, 'internal', 'save 后 cls 还在')
+    assert.equal(rawRead(store.file, 'nocls-2').cls, 'internal', '磁盘 cls 稳定')
+    store.close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 // ---------- 时效 ----------
 test('时效：身体状态会过期', () => {
   const r = judgeFreshness('今天头疼得厉害', { tags: [] })
