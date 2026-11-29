@@ -24,7 +24,8 @@
  */
 
 import { DatabaseSync } from 'node:sqlite'
-import { readFileSync } from 'node:fs'
+import { readFileSync, appendFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 import { findPluginDb } from './wrap.mjs'
 export { findPluginDb }
@@ -187,5 +188,91 @@ export function syncFromPlugin({ pluginDb, targetDb, log } = {}) {
     try {
       dst?.close()
     } catch {}
+  }
+}
+
+/**
+ * 对标插件总库的对账删除（2026-11-29 加，issue #357 收尾）
+ *
+ * 只删同时满足这几条的，宁可少删绝不误删：
+ *   1. 模块库里有、插件库里已经没有（孤儿）
+ *   2. source === 'session'（聊天提炼的）——自驱 autotelic / 外部收录 / 知识 一律不碰
+ *   3. 带 invalidAt 或 archivedAt（已经下架/归档）
+ * 置顶的（pin）也不删。
+ *
+ * apply=true 才真删；删之前整条写进 dropped-*.jsonl 归档，随时能恢复。
+ * dry（默认）只统计、一个字不改。
+ *
+ * @param {object} opts
+ * @param {string} opts.pluginDb 插件库路径（只读）
+ * @param {string} opts.targetDb 咱们的库路径
+ * @param {boolean} [opts.apply] true 才真删，默认 false 只预览
+ * @param {string} [opts.archiveDir] 归档文件放哪，给了才写归档
+ * @param {object} [opts.log]
+ */
+export function reconcileDelete({ pluginDb, targetDb, apply = false, archiveDir = '', log } = {}) {
+  let src
+  try {
+    src = new DatabaseSync(pluginDb, { readOnly: true })
+  } catch (error) {
+    return { ok: false, message: '打不开插件库：' + error.message, matches: 0, removed: 0 }
+  }
+  // 插件库里的 id 集合
+  const pluginIds = new Set()
+  try {
+    for (const r of src.prepare('SELECT id FROM items').all()) pluginIds.add(String(r.id))
+  } catch (error) {
+    try { src.close() } catch {}
+    return { ok: false, message: '读插件库 id 失败：' + error.message, matches: 0, removed: 0 }
+  }
+  try { src.close() } catch {}
+  src = null
+
+  let dst
+  try {
+    dst = new DatabaseSync(targetDb)
+    // 先只读地找出该删的，攒起来
+    const candidates = []
+    for (const r of dst.prepare('SELECT id, json FROM items').all()) {
+      const id = String(r.id)
+      if (pluginIds.has(id)) continue
+      let o
+      try { o = JSON.parse(String(r.json)) } catch { continue }
+      if (String(o.source || '') !== 'session') continue
+      if (!(o.invalidAt || o.archivedAt)) continue
+      if (o.pin) continue
+      candidates.push({ id, json: String(r.json) })
+    }
+
+    const result = { ok: true, matches: candidates.length, removed: 0, archive: '', dry: !apply }
+    if (!apply || candidates.length === 0) {
+      result.removed = 0
+      return result
+    }
+
+    // 真删：先写归档，再在一个事务里删。归档失败就不删（保命）。
+    if (archiveDir) {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+      const archive = join(archiveDir, 'dropped-' + stamp + '.jsonl')
+      const lines = candidates.map((c) => JSON.stringify({ id: c.id, at: Date.now(), item: c.json })).join('\n') + '\n'
+      appendFileSync(archive, lines, 'utf8')
+      result.archive = archive
+    }
+    dst.exec('BEGIN IMMEDIATE')
+    try {
+      const del = dst.prepare('DELETE FROM items WHERE id = ?')
+      for (const c of candidates) del.run(c.id)
+      dst.exec('COMMIT')
+      result.removed = candidates.length
+    } catch (error) {
+      try { dst.exec('ROLLBACK') } catch {}
+      return { ok: false, message: '删除事务失败：' + error.message, matches: candidates.length, removed: 0 }
+    }
+    log?.info?.('[memory-grade] 对账删除：清了 ' + result.removed + ' 条，归档 ' + (result.archive || '无'))
+    return result
+  } catch (error) {
+    return { ok: false, message: error.message, matches: 0, removed: 0 }
+  } finally {
+    try { dst?.close() } catch {}
   }
 }
