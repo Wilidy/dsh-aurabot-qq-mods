@@ -2,7 +2,7 @@
 // 覆盖：判定器、标签规整、存储读写、时效判定、遗忘强度
 import { test } from 'node:test'
 import assert from 'node:assert'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -302,4 +302,117 @@ test('stateOf：强度决定档位', () => {
   assert.equal(stateOf(0.5), 'active', '0.5 该是 active')
   assert.equal(stateOf(0.08), 'sleeping', '0.08 该是 sleeping')
   assert.equal(stateOf(0.01), 'archived', '0.01 该是 archived')
+})
+
+// ---------- 对账删除（review 要求补测）----------
+const { reconcileDelete } = await import(u('lib/sync-plugin.mjs'))
+
+function reconSetup() {
+  const dir = mkdtempSync(join(tmpdir(), 'mg-recon-test-'))
+  const pluginDb = join(dir, 'plugin.sqlite')
+  const targetDb = join(dir, 'mod.sqlite')
+  // 插件库：只有 keep-in-plugin
+  const p = new TestDB(pluginDb)
+  p.exec('CREATE TABLE items (id TEXT PRIMARY KEY, json TEXT NOT NULL)')
+  p.prepare('INSERT INTO items VALUES (?, ?)').run('keep-in-plugin', JSON.stringify({ text: '插件还有' }))
+  p.close()
+  return { dir, pluginDb, targetDb }
+}
+function reconTarget(targetDb, rows) {
+  const t = new TestDB(targetDb)
+  t.exec('CREATE TABLE items (id TEXT PRIMARY KEY, json TEXT NOT NULL)')
+  const put = t.prepare('INSERT INTO items (id, json) VALUES (?, ?)')
+  for (const [id, obj] of Object.entries(rows)) put.run(id, JSON.stringify(obj))
+  t.close()
+}
+function reconIds(targetDb) {
+  const d = new TestDB(targetDb, { readOnly: true })
+  const ids = d.prepare('SELECT id FROM items ORDER BY id').all().map((r) => String(r.id))
+  d.close()
+  return ids
+}
+
+test('对账删除 dry：候选计数对，目标库一行不少', { skip: !TestDB && 'sqlite 不可用' }, () => {
+  const { dir, pluginDb, targetDb } = reconSetup()
+  try {
+    reconTarget(targetDb, {
+      'del-1': { source: 'session', invalidAt: 1, text: '该删' },
+      'keep': { source: 'session', text: '保留' },
+    })
+    const r = reconcileDelete({ pluginDb, targetDb, apply: false })
+    assert.equal(r.ok, true)
+    assert.equal(r.matches, 1, '只有 del-1 进候选')
+    assert.equal(r.removed, 0, 'dry 不删')
+    assert.equal(r.dry, true)
+    assert.deepEqual(reconIds(targetDb), ['del-1', 'keep'], '库里一行没少')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('对账删除 apply：候选被删，matches/removed 一致，归档能还原整条', { skip: !TestDB && 'sqlite 不可用' }, () => {
+  const { dir, pluginDb, targetDb } = reconSetup()
+  try {
+    const full = { id: 'del-1', source: 'session', archivedAt: 9, text: '完整正文', tags: ['x'] }
+    reconTarget(targetDb, { 'del-1': full })
+    const r = reconcileDelete({ pluginDb, targetDb, apply: true, archiveDir: dir })
+    assert.equal(r.ok, true)
+    assert.equal(r.matches, 1)
+    assert.equal(r.removed, 1)
+    assert.deepEqual(reconIds(targetDb), [], '删光了')
+    const af = readdirSync(dir).filter((f) => f.startsWith('dropped-'))
+    assert.equal(af.length, 1, '写了一份归档')
+    const line = JSON.parse(readFileSync(join(dir, af[0]), 'utf8').trim())
+    assert.equal(line.id, 'del-1')
+    assert.deepEqual(JSON.parse(line.item), full, '归档里整条能还原')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('对账删除过滤：非session、无下架标记、pin 三类都不进候选', { skip: !TestDB && 'sqlite 不可用' }, () => {
+  const { dir, pluginDb, targetDb } = reconSetup()
+  try {
+    reconTarget(targetDb, {
+      'a-not-session': { source: 'autotelic', invalidAt: 1 },
+      'b-not-down': { source: 'session' },
+      'c-pinned': { source: 'session', invalidAt: 1, pin: true },
+      'd-knowledge': { source: 'knowledge', archivedAt: 1 },
+    })
+    const r = reconcileDelete({ pluginDb, targetDb, apply: false })
+    assert.equal(r.ok, true)
+    assert.equal(r.matches, 0, '四类全被挡住')
+    assert.equal(reconIds(targetDb).length, 4, '一条没删')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('对账删除：插件库里仍存在的 id 不删', { skip: !TestDB && 'sqlite 不可用' }, () => {
+  const { dir, pluginDb, targetDb } = reconSetup()
+  try {
+    // keep-in-plugin 在插件库里也存在，即便带下架标记也不能删
+    reconTarget(targetDb, { 'keep-in-plugin': { source: 'session', invalidAt: 1 } })
+    const r = reconcileDelete({ pluginDb, targetDb, apply: true, archiveDir: dir })
+    assert.equal(r.ok, true)
+    assert.equal(r.matches, 0)
+    assert.equal(r.removed, 0)
+    assert.deepEqual(reconIds(targetDb), ['keep-in-plugin'], '还在插件库的那条保住了')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('对账删除：归档写失败时一条都不删并返回原因', { skip: !TestDB && 'sqlite 不可用' }, () => {
+  const { dir, pluginDb, targetDb } = reconSetup()
+  try {
+    reconTarget(targetDb, { 'del-1': { source: 'session', invalidAt: 1 } })
+    // archiveDir 指到一个「文件」而不是目录，appendFileSync 必定失败
+    const badDir = join(dir, 'not-a-dir')
+    writeFileSync(badDir, 'i am a file')
+    const r = reconcileDelete({ pluginDb, targetDb, apply: true, archiveDir: badDir })
+    assert.equal(r.ok, false, '返回失败')
+    assert.ok(r.message, '带失败原因：' + r.message)
+    assert.equal(r.removed, 0, '一条没删')
+    assert.deepEqual(reconIds(targetDb), ['del-1'], '库里那条还在')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('对账删除：1.2.x 隔离——apply 会被挡（路由层 writeBlocked 由 index 保证）', () => {
+  // 这条是契约说明：index.mjs 的 /reconcile/run 里
+  // if (!supportsRouteAccess && apply) return writeBlocked()
+  // 与 /mem/update、/inbox/absorb 同款。此处仅断言函数本身不依赖插件版本。
+  assert.equal(typeof reconcileDelete, 'function', 'reconcileDelete 可独立导入，不绑插件版本')
 })
