@@ -27,7 +27,7 @@ try {
 import { openInbox } from './lib/inbox.mjs'
 import { normalizeTags } from './lib/tags.mjs'
 import { judgeFreshness } from './lib/freshness.mjs'
-import { syncFromPlugin } from './lib/sync-plugin.mjs'
+import { syncFromPlugin, reconcileDelete } from './lib/sync-plugin.mjs'
 import { wrapMemoryAdd, findPluginDb, patchClsWithRetry } from './lib/wrap.mjs'
 import { cleanAllProfiles } from './lib/profile.mjs'
 import { makeGrader, FAMILY_TAG, KNOWLEDGE_TAG, GROUP_TAG } from './lib/grade.mjs'
@@ -1764,6 +1764,32 @@ api.on('prompt', (content, info) => {
         try { store.reload?.() } catch (e) { api.log?.warn?.('[memory-grade] 同步后重建 index 失败：' + e.message) }
       }
       return { ...r, pluginDb }
+    }, { access: 'panel' })
+
+    // 2026-11-29 加：对标插件总库的对账删除。
+    // ?dry=1（默认）只看能清哪些不删；?apply=1 才真删，删前整条写归档。
+    // 不挂定时任务——只能手动点，点一下才算授权，绝不神不知鬼不觉删东西。
+    api.route('/reconcile/run', async (req) => {
+      if (!store) return { ok: false, message: '记忆库没开' }
+      const pluginDb = findPluginDb(dataDir)
+      if (!pluginDb) return { ok: false, message: '没找到插件的 memory.sqlite' }
+      const q = api.core?.http?.query?.(req) || {}
+      const apply = String(q.apply || '') === '1'
+      // 1.2.x 上只允许 dry（这里 dry=不 apply）
+      if (!supportsRouteAccess && apply) return writeBlocked()
+      try {
+        const r = reconcileDelete({
+          pluginDb, targetDb: store.file, apply,
+          archiveDir: dataDir, log: api.log,
+        })
+        // 真删了才重建内存 index
+        if (r.ok && r.removed > 0) {
+          try { store.reload?.() } catch (e) { api.log?.warn?.('[memory-grade] 对账删除后重建 index 失败：' + e.message) }
+        }
+        return { ...r, pluginDb }
+      } catch (error) {
+        return { ok: false, message: '对账出错：' + error.message }
+      }
     }, { access: 'panel' })
 
     // 2026-11-24 爸爸定：面板上要能直接看记忆、改记忆。
