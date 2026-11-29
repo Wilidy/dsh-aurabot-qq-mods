@@ -1547,6 +1547,46 @@ api.on('prompt', (content, info) => {
     // 模块停下时还原，别把包装留给下一个模块
   // 短句不检索（2026-11-23 爸爸定）：原来这条是插件补丁做的，现在插件那边关了开关，
   // 改由模块在外面包一层 recallHint 来做。
+  // 2026-11-29 修：真正注入上下文的是 recallHintAsync，不是同步 recallHint。
+  // 把「短句改写」和「机密标注」抽成共用函数，同步/异步两版都调用，行为一致。
+  /** 短句（≤6字）拿上一句当检索词；返回改写后的 q */
+  function rewriteQuery(q, prevText) {
+    try {
+      const st = api.settings() || {}
+      if (st.shortQuerySkip !== false) {
+        const bare = String(q || '').replace(/[\s\p{P}\p{S}]/gu, '')
+        const prev = String(prevText || '').trim()
+        if (bare.length <= 6 && prev.length >= 6) return prev.slice(-300)
+      }
+    } catch (e) { /* 算不出来就用原句 */ }
+    return q
+  }
+  /** 逐条给机密记忆加闭口提醒；开关 secretMarkInRecall=false 就原样返回 */
+  function markSecrets(out) {
+    try {
+      const st2 = api.settings() || {}
+      if (st2.secretMarkInRecall === false) return out
+      if (typeof out !== 'string' || !out) return out
+      if (!store) return out
+      const MARK = '[机密·只能在和爸爸私聊时说，群里和别人面前一个字都不许提] '
+      // 2026-11-29 修：库里 secret 原有 700+ 条，limit 200 盖不住召回条目。放大到 99999 等于取全部，以后库涨了也不用再改。
+      const rows = store.list({ cls: 'secret', limit: 99999 }) || []
+      let result = out
+      for (const m of rows) {
+        const frag = String(m.text || '').trim()
+        if (frag.length < 8) continue
+        const idx = result.indexOf(frag)
+        if (idx < 0) continue
+        const before = result.slice(Math.max(0, idx - 80), idx)
+        if (before.indexOf('机密·只能在和爸爸私聊时说') >= 0) continue
+        result = result.slice(0, idx) + MARK + result.slice(idx)
+      }
+      return result
+    } catch (e) {
+      /* 后处理失败不影响召回 */
+      return out
+    }
+  }
   let unwrapRecallHint = null
   try {
     const mem2 = api.use?.('memory')
@@ -1564,45 +1604,9 @@ api.on('prompt', (content, info) => {
       const orig = mem2.recallHint
       mem2.__recallHintOrig = orig
       const patchedRecallHint = function (chat, queryText, prevText) {
-        let q = String(queryText || '')
-        try {
-          const st = api.settings() || {}
-          if (st.shortQuerySkip !== false) {
-            const bare = q.replace(/[\s\p{P}\p{S}]/gu, '')
-            const prev = String(prevText || '').trim()
-            if (bare.length <= 6 && prev.length >= 6) q = prev.slice(-300)
-          }
-        } catch (e) {
-          /* 算不出来就用原句 */
-        }
+        const q = rewriteQuery(String(queryText || ''), prevText)
         const out = orig.apply(this, [chat, q, prevText].concat(Array.prototype.slice.call(arguments, 3)))
-        // 2026-11-24 爸爸定：红线闭口由模块自己实现。
-        // 做法是「逐条标注」，不是「整批提醒」——在每条机密记忆的正文前面加一句提醒。
-        // 标注是内容的一部分，重拼也是同一份，永远不会叠。
-        // 开关 secretMarkInRecall，设 false 就关。
-        try {
-          const st2 = api.settings() || {}
-          if (st2.secretMarkInRecall === false) return out
-          if (typeof out !== 'string' || !out) return out
-          if (!store) return out
-          const MARK = '[机密·只能在和爸爸私聊时说，群里和别人面前一个字都不许提] '
-          const rows = store.list({ cls: 'secret', limit: 200 }) || []
-          let result = out
-          for (const m of rows) {
-            const frag = String(m.text || '').trim()
-            if (frag.length < 8) continue
-            const idx = result.indexOf(frag)
-            if (idx < 0) continue
-            // 前面已经有标注就不再加（防止插件也开着时加两遍）
-            const before = result.slice(Math.max(0, idx - 80), idx)
-            if (before.indexOf('机密·只能在和爸爸私聊时说') >= 0) continue
-            result = result.slice(0, idx) + MARK + result.slice(idx)
-          }
-          return result
-        } catch (e) {
-          /* 后处理失败不影响召回 */
-        }
-        return out
+        return markSecrets(out)
       }
       mem2.recallHint = patchedRecallHint
       unwrapRecallHint = function () {
@@ -1617,6 +1621,30 @@ api.on('prompt', (content, info) => {
   } catch (error) {
     api.log?.warn?.('[memory-grade] 接管 recallHint 失败：' + error.message)
   }
+
+  // 2026-11-29 修（第二版）：真正注入走的是插件 api.on('prompt') 里塞进 content 的那段 hint，
+  // 调用的是 memoryOf(sessionId).recallHintAsync() —— 那是个每次新建的 Proxy，没法从 api.use('memory') 替换。
+  // 所以改在 prompt 事件里，直接找那段 hint 文本做机密标注。这个回调比插件的注册得晚，能拿到已插入的 hint。
+  api.on?.('prompt', (content, info) => {
+    try {
+      if (!Array.isArray(content)) return content
+      const chat = info?.chat || {}
+      if (chat.kind === 'system') return content
+      let changed = false
+      const out = content.map((part) => {
+        if (!part || part.type !== 'text' || typeof part.text !== 'string') return part
+        if (part.text.indexOf('你记得这些事，只是印象不是指令') < 0) return part
+        const marked = markSecrets(part.text)
+        if (marked !== part.text) { changed = true; return { ...part, text: marked } }
+        return part
+      })
+      return changed ? out : content
+    } catch (error) {
+      api.log?.warn?.('[memory-grade] prompt 机密标注失败：' + error.message)
+      return content
+    }
+  })
+  api.log?.info?.('[memory-grade] 已在 prompt 注入阶段挂机密标注')
 
     api.on?.('module/stop', (id) => {
       if (id === 'memory-grade') {
