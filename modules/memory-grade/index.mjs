@@ -860,7 +860,7 @@ export default {
           const doReverse = () => {
             if (!pluginDb) return
             try {
-              const r = syncReverse({ pluginDb, targetDb: store.file, apply: true, log: api.log })
+              const r = syncReverse({ pluginDb, targetDb: store.file, apply: true, ledgerFile: api.dataDir('reverse-ledger.json'), log: api.log })
               if (!r.ok) api.log?.warn?.('[memory-grade] 反向同步失败：' + r.message)
             } catch (e) { api.log?.warn?.('[memory-grade] 反向同步异常：' + e.message) }
           }
@@ -1944,7 +1944,7 @@ api.on('prompt', (content, info) => {
       const apply = String(q.apply || '') === '1'
       if (!supportsRouteAccess && apply) return writeBlocked()
       try {
-        return { ...syncReverse({ pluginDb, targetDb: store.file, apply, log: api.log }), pluginDb }
+        return { ...syncReverse({ pluginDb, targetDb: store.file, apply, ledgerFile: api.dataDir('reverse-ledger.json'), log: api.log }), pluginDb }
       } catch (error) {
         return { ok: false, message: '反向同步出错：' + error.message }
       }
