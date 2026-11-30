@@ -10,7 +10,7 @@
  *  3) hits/lastHit/hitDays/__seq/lastHitDay/tierSince 一律保留插件值（插件是运行时新值）
  * 默认 dry；apply 才写，写前备份插件库。
  */
-import { readFileSync, copyFileSync, rmSync, readdirSync } from 'node:fs'
+import { readFileSync, writeFileSync, copyFileSync, rmSync, readdirSync } from 'node:fs'
 import { dirname, basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
@@ -29,11 +29,28 @@ function load(db) {
   return d
 }
 
+// 回灌账本：记下曾经写过插件库的 id。插件库里没了但账本里还有 = 用户删的，不再复活。
+function readLedger(file) {
+  const empty = { synced: new Set(), deleted: new Set() }
+  if (!file) return empty
+  try {
+    const o = JSON.parse(readFileSync(file, 'utf8'))
+    return {
+      synced: new Set(Array.isArray(o?.synced) ? o.synced.map(String) : []),
+      deleted: new Set(Array.isArray(o?.deleted) ? o.deleted.map(String) : []),
+    }
+  } catch { return empty }
+}
+function writeLedger(file, synced, deleted, log) {
+  if (!file) return
+  try { writeFileSync(file, JSON.stringify({ synced: [...synced], deleted: [...deleted] }), 'utf8') } catch (e) { log?.warn?.('[memory-grade] 回灌账本写入失败：' + e.message) }
+}
+
 /**
- * @param {{ pluginDb: string, targetDb: string, apply?: boolean, log?: object }} o
+ * @param {{ pluginDb: string, targetDb: string, apply?: boolean, ledgerFile?: string, log?: object }} o
  *   targetDb = 模块库(store.file)；pluginDb = 插件 memory.sqlite
  */
-export function syncReverse({ pluginDb, targetDb, apply = false, log } = {}) {
+export function syncReverse({ pluginDb, targetDb, apply = false, ledgerFile = '', log } = {}) {
   if (!pluginDb || !targetDb) return { ok: false, message: '没给路径' }
   // 只处理 sqlite 后端
   try {
@@ -49,13 +66,15 @@ export function syncReverse({ pluginDb, targetDb, apply = false, log } = {}) {
     const p = load(plugin)
     const m = load(mod)
 
+    const { synced, deleted } = readLedger(ledgerFile)
     const addIds = []
     const updateRows = []
     // 2026-11-30 修：插件库删了、但没跑对账的条目，反向会把"模块有插件没有"当新东西写回，
-    // 等于把删掉的又复活。这里跟 reconcileDelete 用同一个口径：source=session 且已失效/归档、
-    // 没置顶的条目 = 等着对账删的，反向一律跳过，绝不写回。
+    // 等于把删掉的又复活。这里跟 reconcileDelete 用同一个口径：已失效/归档、没置顶的条目跳过。
     let skipped = 0
     let skippedSource = 0
+    let skippedDeleted = 0
+    const newlyDeleted = [] // 账本里有、插件里没了：用户删的，从账本移除，永久不再回灌
     // 任何已失效/归档的条目都不回灌，不管 source（用户删之前可能已标失效）。
     // 置顶(pin)的保留。
     const isPendingDelete = (o) => !o?.pin && !!(o?.invalidAt || o?.archivedAt)
@@ -66,6 +85,10 @@ export function syncReverse({ pluginDb, targetDb, apply = false, log } = {}) {
       if (!isReversable(mo)) { skippedSource++; continue }
       if (!p.has(k)) {
         if (isPendingDelete(mo)) { skipped++; continue }
+        // 用户删过的 id 永久不再回灌。
+        if (deleted.has(k)) { skippedDeleted++; continue }
+        // 账本里记着曾回灌过、现在插件库没了 = 用户删的，移入 deleted，绝不复活。
+        if (synced.has(k)) { skippedDeleted++; newlyDeleted.push(k); continue }
         addIds.push([k, mj]); continue
       }
       try { po = JSON.parse(p.get(k)) } catch { continue }
@@ -79,7 +102,7 @@ export function syncReverse({ pluginDb, targetDb, apply = false, log } = {}) {
       updateRows.push([k, JSON.stringify(merged)])
     }
 
-    const result = { ok: true, dry: !apply, pluginTotal: p.size, moduleTotal: m.size, add: addIds.length, update: updateRows.length, skipped, skippedSource }
+    const result = { ok: true, dry: !apply, pluginTotal: p.size, moduleTotal: m.size, add: addIds.length, update: updateRows.length, skipped, skippedSource, skippedDeleted }
     if (!apply) { try { plugin.close() } catch {} try { mod.close() } catch {}; return result }
 
     // apply：关掉只读连接。插件库是 WAL 模式，先 checkpoint 把 WAL 并回主库，
@@ -88,6 +111,7 @@ export function syncReverse({ pluginDb, targetDb, apply = false, log } = {}) {
     plugin = null
     try {
       const ck = new DatabaseSync(pluginDb)
+      ck.exec('PRAGMA busy_timeout = 5000')
       ck.exec('PRAGMA wal_checkpoint(TRUNCATE)')
       try { ck.close() } catch {}
     } catch (e) { log?.warn?.('[memory-grade] 反向同步 checkpoint 失败，仍继续备份：' + e.message) }
@@ -116,6 +140,10 @@ export function syncReverse({ pluginDb, targetDb, apply = false, log } = {}) {
       const upd = wr.prepare('UPDATE items SET json=? WHERE id=?')
       for (const [k, j] of updateRows) upd.run(j, k)
       wr.exec('COMMIT')
+      // 账本：用户删的移除（不再回灌），本次新回灌的加入。
+      for (const k of newlyDeleted) { synced.delete(k); deleted.add(k) }
+      for (const [k] of addIds) synced.add(k)
+      writeLedger(ledgerFile, synced, deleted, log)
     } catch (e) {
       try { wr.exec('ROLLBACK') } catch {}
       try { wr.close() } catch {}
@@ -132,7 +160,7 @@ export function syncReverse({ pluginDb, targetDb, apply = false, log } = {}) {
     }
     try { wr.close() } catch {}
     result.rtFieldClobbered = bad
-    log?.info?.('[memory-grade] 反向同步：新增 ' + addIds.length + '，字段更新 ' + updateRows.length + '，跳过待删 ' + skipped + '，非回灌来源 ' + skippedSource + '，运行时字段误改 ' + bad)
+    log?.info?.('[memory-grade] 反向同步：新增 ' + addIds.length + '，字段更新 ' + updateRows.length + '，跳过待删 ' + skipped + '，非回灌来源 ' + skippedSource + '，用户删除不复活 ' + skippedDeleted + '，运行时字段误改 ' + bad)
     return result
   } catch (e) {
     return { ok: false, message: e.message }
