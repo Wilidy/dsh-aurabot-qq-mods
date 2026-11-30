@@ -97,3 +97,26 @@ test('用户删掉的回灌记忆永久不复活', () => {
     assert.equal(s.get('once'), null)
   } finally { s.cleanup() }
 })
+
+
+test('老镜像迁移：两边同 id 的条目记账后，删除不复活', () => {
+  const s = sandbox()
+  try {
+    // 插件和模块一开始就有同一条（模拟老版本已写回的镜像，账本为空）
+    s.put(s.P, 'mirror', s.base('autotelic', { text: '老镜像' }))
+    s.put(s.M, 'mirror', s.base('autotelic', { text: '老镜像' }))
+    s.close()
+    // 第一次 apply：p.has(k) 分支应把它补记进 synced
+    const r1 = s.run(true)
+    assert.equal(r1.add, 0)
+    assert.equal(s.get('mirror').text, '老镜像')
+    // 用户从插件删掉
+    s.delFromPlugin('mirror')
+    assert.equal(s.get('mirror'), null)
+    // 第二次 apply：账本已记账 → 不复活
+    const r2 = s.run(true)
+    assert.equal(r2.skippedDeleted, 1)
+    assert.equal(r2.add, 0)
+    assert.equal(s.get('mirror'), null)
+  } finally { s.cleanup() }
+})
