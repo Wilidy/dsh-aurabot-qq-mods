@@ -20,6 +20,11 @@ return function MemoryGradePanel({ toast }) {
   // 2026-11-29 加：对标插件总库的对账删除
   const [recon, setRecon] = React.useState(null)
   const [reconBusy, setReconBusy] = React.useState('')
+  // 2026-11-30 加：自驱流水提炼 + 反向写回插件库
+  const [digest, setDigest] = React.useState(null)
+  const [digestBusy, setDigestBusy] = React.useState('')
+  const [rev, setRev] = React.useState(null)
+  const [revBusy, setRevBusy] = React.useState('')
 
   const load = () => {
     call('/inbox/stats').then(setStats).catch(() => setStats(null))
@@ -169,6 +174,34 @@ return function MemoryGradePanel({ toast }) {
       toast(e.message, 'err')
     }
     setReconBusy('')
+  }
+
+  // 2026-11-30 加：自驱流水提炼，dry 数条数、apply 才调模型写库
+  const runDigest = async (apply) => {
+    if (apply && !window.confirm('提炼自驱流水？会调模型整理成记忆写进模块总库。确定继续？')) return
+    setDigestBusy(apply ? 'apply' : 'dry')
+    try {
+      const r = await call('/flow/digest' + (apply ? '?apply=1' : '?dry=1'))
+      setDigest(r)
+      if (!r.ok) toast(r.message || '提炼出错', 'err')
+      else if (apply) toast(r.added ? ('写成 ' + r.added + ' 条记忆') : '没提炼出新东西', 'ok')
+      else toast('有 ' + r.pending + ' 条自驱流水待提炼', 'ok')
+    } catch (e) { toast(e.message, 'err') }
+    setDigestBusy('')
+  }
+
+  // 2026-11-30 加：反向写回插件库，dry 数条数、apply 才写
+  const runRev = async (apply) => {
+    if (apply && !window.confirm('写回插件库？会把模块独有的记忆和盖章写回去，写前自动备份。确定继续？')) return
+    setRevBusy(apply ? 'apply' : 'dry')
+    try {
+      const r = await call('/reverse/sync' + (apply ? '?apply=1' : '?dry=1'))
+      setRev(r)
+      if (!r.ok) toast(r.message || '反向同步出错', 'err')
+      else if (apply) toast('回灌 ' + r.add + ' 条、更新 ' + r.update + ' 条', 'ok')
+      else toast('能回灌 ' + r.add + ' 条、更新 ' + r.update + ' 条（只预览）', 'ok')
+    } catch (e) { toast(e.message, 'err') }
+    setRevBusy('')
   }
 
   // 2026-11-24 修：/inbox/stats 返回的字段是 total 和 undone，原来这里找 pending，
@@ -371,6 +404,40 @@ return function MemoryGradePanel({ toast }) {
                     ? '能清 ' + recon.matches + ' 条（只是预览，没动库）'
                     : '清了 ' + recon.removed + ' 条' + (recon.archive ? '，归档 ' + recon.archive.split(/[\\/]/).pop() : ''))
                 : '出错：' + (recon.message || '未知'))
+          : null)),
+
+    // ---- 自驱流水提炼 + 反向写回（2026-11-30 加）----
+    h(FoldCard, {
+      id: 'bidir',
+      title: '自驱提炼与双向同步',
+      desc: '把自驱思考提炼成记忆，再把模块成果写回插件库，让聊天召回得到。',
+    },
+      h('div', { className: 'ab-small', style: { lineHeight: 1.8 } },
+        h('div', { className: 'ab-muted', style: { marginBottom: 8 } },
+          '自动开关和频率在「设置」里改（⑦ 双向那组）：提炼/反向各有 关/手动/自动 三档，默认都关。这里是手动验证用的，点一下才算数。'),
+        h('div', { className: 'ab-muted', style: { marginBottom: 6 } }, '① 自驱流水 → 模块总库'),
+        h('div', { className: 'ab-flex', style: { gap: 8, flexWrap: 'wrap', marginBottom: 10 } },
+          h(ui.Btn, { small: true, onClick: () => runDigest(false), disabled: digestBusy !== '' },
+            digestBusy === 'dry' ? '查着呢…' : '检查待提炼（只预览）'),
+          h(ui.Btn, { small: true, onClick: () => runDigest(true), disabled: digestBusy !== '' },
+            digestBusy === 'apply' ? '提炼中…' : '提炼并写入')),
+        digest
+          ? h('div', { className: 'ab-muted', style: { marginBottom: 8 } },
+              digest.ok
+                ? (digest.dry ? '待提炼 ' + digest.pending + ' 条（只预览）' : '写成 ' + digest.added + ' 条记忆')
+                : '出错：' + (digest.message || '未知'))
+          : null,
+        h('div', { className: 'ab-muted', style: { marginBottom: 6 } }, '② 模块总库 → 插件库（只回灌字段和独有记忆，不碰召回统计）'),
+        h('div', { className: 'ab-flex', style: { gap: 8, flexWrap: 'wrap' } },
+          h(ui.Btn, { small: true, onClick: () => runRev(false), disabled: revBusy !== '' },
+            revBusy === 'dry' ? '查着呢…' : '检查能回灌（只预览）'),
+          h(ui.Btn, { small: true, onClick: () => runRev(true), disabled: revBusy !== '' },
+            revBusy === 'apply' ? '写回中…' : '写回插件库')),
+        rev
+          ? h('div', { className: 'ab-muted', style: { marginTop: 8 } },
+              rev.ok
+                ? (rev.dry ? '能回灌 ' + rev.add + ' 条、更新 ' + rev.update + ' 条（只预览）' : '回灌 ' + rev.add + ' 条、更新 ' + rev.update + ' 条')
+                : '出错：' + (rev.message || '未知'))
           : null)),
 
     // ---- 判定规则速查 ----
