@@ -96,7 +96,10 @@ export function openFlow(dir, opts = {}) {
     const chatId = String(row?.chatId || '').trim()
     const text = cleanText(row?.text)
     if (!chatId || !text) return false
-    if (chatId.startsWith('system:')) return false // 后台自省回合没有价值
+    // 2026-11-30 爸爸定：自驱四个工作会话要进流水，好把思考记忆串起来。
+    // 只放行 system:autotelic*，其余后台 system 会话仍挡（没价值）。
+    const isAutotelic = chatId.startsWith('system:autotelic')
+    if (chatId.startsWith('system:') && !isAutotelic) return false
     const item = {
       t: Number(row?.t) || now(),
       chatId,
@@ -106,13 +109,15 @@ export function openFlow(dir, opts = {}) {
       text,
       digested: 0,
       // 2026-11-24 爸爸定：每条进库就盖密级，拼上下文时按它筛
-      cls: (() => {
-        try {
-          return classify({ text, tags: [], chatId })
-        } catch {
-          return 'internal'
-        }
-      })(),
+      cls: isAutotelic
+        ? 'internal' // 自驱是她自己的工作思考，固定 internal，不走判定器
+        : (() => {
+            try {
+              return classify({ text, tags: [], chatId })
+            } catch {
+              return 'internal'
+            }
+          })(),
     }
     try {
       mkdirSync(dir, { recursive: true })
@@ -173,13 +178,14 @@ export function openFlow(dir, opts = {}) {
   }
 
   /** 把某些记录标成「已提炼」。传时间范围最方便：summary 跑完把那段标掉 */
-  function markDigested({ beforeMs, chatId = '' } = {}) {
+  function markDigested({ beforeMs, chatId = '', chatPrefix = '' } = {}) {
     const all = loadAll()
     let n = 0
     for (const r of all) {
       if (r.digested === 1) continue
       if (beforeMs && r.t >= beforeMs) continue
       if (chatId && r.chatId !== chatId) continue
+      if (chatPrefix && !String(r.chatId || '').startsWith(chatPrefix)) continue
       r.digested = 1
       n++
     }
