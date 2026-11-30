@@ -92,6 +92,9 @@ export function syncReverse({ pluginDb, targetDb, apply = false, ledgerFile = ''
         addIds.push([k, mj]); continue
       }
       try { po = JSON.parse(p.get(k)) } catch { continue }
+      // 账本迁移：老版本写回的镜像条目账本里没有，这里补记，
+      // 否则用户删掉后下一次会被当"模块独有"再插回去。
+      synced.add(k)
       const changes = {}
       if (mo.cls && mo.cls !== po.cls) changes.cls = mo.cls
       if (mo.editedAt && mo.editedAt !== po.editedAt) {
