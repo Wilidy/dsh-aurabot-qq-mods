@@ -36,6 +36,8 @@ import { openStore } from './lib/store.mjs'
 import { openStoreSqlite, sqliteAvailable } from './lib/store-sqlite.mjs'
 import { strengthOf, stateOf, decay, purgeArchived } from './lib/forget.mjs'
 import { openFlow, renderRecent } from './lib/flow.mjs'
+import { digestFlowToStore } from './lib/digest-flow.mjs'
+import { syncReverse } from './lib/sync-reverse.mjs'
 /**
  * 把插件记忆库里「不是聊天得来的」那些抄进收件箱。
  *
@@ -280,53 +282,7 @@ async function absorbInbox({ inbox, api, log, memory, max = 300 } = {}) {
   return { ok: true, message: `消化了 ${rows.length} 条，记下 ${added} 条`, added, bySrc }
 }
 
-export default {
-  id: 'memory-grade',
-  name: '记忆总库',
-  version: '2.1.5',
-  api: 1,
-  description: '存记忆、判密级、贴标签、算时效，还能顺手标八卦。写库前自动盖章，过期的只标「当时」不删除。东西全在自己机器上，不联网、不外传。',
-  panel: 'panel.js',
-
-  defaults: {
-    personaName: '',
-    familyNames: '',
-    ownerQQ: '',
-    familyQQ: '',
-    extraSecretWords: '',
-    extraPublicWords: '',
-    warnOnStart: true,
-    enableGua: false,
-    ownerKey: '',
-    enableDecay: true,
-    decaySleep: 0.12,
-    decayArchive: 0.04,
-    decayByDays: false,
-    decayDays: 90,
-    autoDecayHours: 24,
-    autoCollect: false,
-    collectChats: '',
-    collectEveryMin: 30,
-    enableFlow: true,
-    flowKeepDays: 3,
-    flowShare: false,
-    flowShareMinutes: 180,
-    flowShareChars: 600,
-    expireScan: true,
-    // 存储引擎：'json' 还是 'sqlite'。默认 json，用熟了再换
-    storage: 'json',
-    trivialDecay: true, // 碎片压权重：短句压到很低，让遗忘曲线自己清
-    trivialImportance: 0.1, // 碎片压到多少
-    redLine: true, // 机密红线：非主人场合带家里身份就整条拦下
-    neverForget: true,
-    clsSelfCheck: true, // 每小时自检密级 // 过目不忘：知识类重要度一直保持 0.6 以上
-    inboxKeepDays: 30, // 收件箱归档保留天数，超了自动删
-    bakKeepDays: 7, // .bak 备份保留天数，超了自动删
-    autoStamp: true,
-    cleanProfiles: true,
-  },
-
-  settings: [
+const SETTINGS_DEFS = [
 
     {
       key: 'personaName',
@@ -583,7 +539,99 @@ export default {
           'SQLite：只写改动的那一条，库里上万条时快几百倍。' +
           '换引擎不会丢数据——切到 sqlite 时会自动把现有 memory.json 搬过去；切回 JSON 则继续读原来的 memory.json。',
       },
-  ],
+    {
+      key: 'flowDigestMode',
+      label: '⑦ 双向 · 自驱流水提炼',
+      type: 'select',
+      default: 'off',
+      options: [
+        { value: 'off', label: '关（默认）' },
+        { value: 'manual', label: '只在面板手动点' },
+        { value: 'auto', label: '自动定时' },
+      ],
+      hint: '把自驱工作会话的思考，定期整理成记忆写进模块总库。默认关；想用先在面板手动点验证。',
+    },
+    {
+      key: 'flowDigestMinutes',
+      label: '⑦ 双向 · 提炼频率（分钟）',
+      type: 'number',
+      default: 60,
+      hint: '自动提炼时多久跑一次，最小 5 分钟，默认 60。',
+      placeholder: '60',
+    },
+    {
+      key: 'reverseMode',
+      label: '⑦ 双向 · 反向写回插件库',
+      type: 'select',
+      default: 'off',
+      options: [
+        { value: 'off', label: '关（默认）' },
+        { value: 'manual', label: '只在面板手动点' },
+        { value: 'auto', label: '自动定时' },
+      ],
+      hint: '把模块总库里消化/盖章的成果写回插件库，这样聊天召回才看得到。默认关。',
+    },
+    {
+      key: 'reverseMinutes',
+      label: '⑦ 双向 · 反向写回频率（分钟）',
+      type: 'number',
+      default: 60,
+      hint: '自动反向写回时多久跑一次，最小 5 分钟，默认 60。',
+      placeholder: '60',
+    },
+  ]
+
+export default {
+  id: 'memory-grade',
+  name: '记忆总库',
+  version: '2.1.5',
+  api: 1,
+  description: '存记忆、判密级、贴标签、算时效，还能顺手标八卦。写库前自动盖章；遗忘只标时效、休眠归档不真删，真要删得手动对账——插件库里删了的，对账时这边跟着删（删前整条归档），绝不自动删。带实时大脑记各会话近况、按密级注入；过目不忘让知识类永不淡；自驱思考能提炼进总库，再双向写回插件库让聊天召回得到。东西全在自己机器上，不联网、不外传。',
+  panel: 'panel.js',
+  settings: SETTINGS_DEFS,
+
+  defaults: {
+    personaName: '',
+    familyNames: '',
+    ownerQQ: '',
+    familyQQ: '',
+    extraSecretWords: '',
+    extraPublicWords: '',
+    warnOnStart: true,
+    enableGua: false,
+    ownerKey: '',
+    enableDecay: true,
+    decaySleep: 0.12,
+    decayArchive: 0.04,
+    decayByDays: false,
+    decayDays: 90,
+    autoDecayHours: 24,
+    autoCollect: false,
+    collectChats: '',
+    collectEveryMin: 30,
+    enableFlow: true,
+    flowKeepDays: 3,
+    flowShare: false,
+    flowShareMinutes: 180,
+    flowShareChars: 600,
+    expireScan: true,
+    // 存储引擎：'json' 还是 'sqlite'。默认 json，用熟了再换
+    storage: 'json',
+    trivialDecay: true, // 碎片压权重：短句压到很低，让遗忘曲线自己清
+    trivialImportance: 0.1, // 碎片压到多少
+    redLine: true, // 机密红线：非主人场合带家里身份就整条拦下
+    neverForget: true,
+    clsSelfCheck: true, // 每小时自检密级 // 过目不忘：知识类重要度一直保持 0.6 以上
+    inboxKeepDays: 30, // 收件箱归档保留天数，超了自动删
+    bakKeepDays: 7, // .bak 备份保留天数，超了自动删
+    autoStamp: true,
+    cleanProfiles: true,
+    // 2026-11-30 双向：默认全关，框架会把缺的键补进 config
+    flowDigestMode: 'off',
+    flowDigestMinutes: 60,
+    reverseMode: 'off',
+    reverseMinutes: 60,
+  },
 
   setup(api) {
     // 每次判断都现读设置：改了立即生效，不用重载
@@ -691,6 +739,8 @@ export default {
     let profileTimer = null
     let flowPruneTimer = null
     let clsCheckTimer = null
+    let flowDigestTimer = null  // 2026-11-30 自驱流水提炼进总库
+    let reverseTimer = null     // 2026-11-30 模块库反向写回插件库
     const lastCollectAt = new Map()
     const recentLines = new Map()
     const KEEP_PER_CHAT = 200
@@ -705,6 +755,8 @@ export default {
       if (profileTimer) { clearInterval(profileTimer); profileTimer = null }
       if (flowPruneTimer) { clearInterval(flowPruneTimer); flowPruneTimer = null }
       if (clsCheckTimer) { clearInterval(clsCheckTimer); clsCheckTimer = null }
+      if (flowDigestTimer) { clearInterval(flowDigestTimer); flowDigestTimer = null }
+      if (reverseTimer) { clearInterval(reverseTimer); reverseTimer = null }
     }
 
     function startTimers() {
@@ -783,6 +835,38 @@ export default {
         syncTimer.unref?.()
         // 启动 20 秒后先跑一次（等模块都加载完，别抢）
         setTimeout(() => { try { doSync() } catch { /* 下次再来 */ } }, 20000)?.unref?.()
+      }
+
+      // 2026-11-30 ② 自驱流水提炼进总库：默认关，auto 才定时跑。
+      // manual=只在面板点；off=完全不跑。model 调用走 api.ask，失败不标记下次重试。
+      const digestMode = String(st.flowDigestMode || 'off')
+      if (flow && store && digestMode === 'auto') {
+        const mins = Math.max(5, Number(st.flowDigestMinutes) || 60)
+        const doDigest = () => {
+          digestFlowToStore({ flow, api, store, log: api.log })
+            .catch((e) => api.log?.warn?.('[memory-grade] 自驱流水提炼异常：' + e.message))
+        }
+        flowDigestTimer = setInterval(doDigest, mins * 60000)
+        flowDigestTimer.unref?.()
+        setTimeout(() => { try { doDigest() } catch { /* 下次 */ } }, 60000)?.unref?.()
+      }
+
+      // 2026-11-30 ③ 模块库反向写回插件库：默认关，auto 才定时跑。
+      if (store) {
+        const revMode = String(st.reverseMode || 'off')
+        if (revMode === 'auto') {
+          const mins = Math.max(5, Number(st.reverseMinutes) || 60)
+          const pluginDb = findPluginDb(dataDir)
+          const doReverse = () => {
+            if (!pluginDb) return
+            try {
+              const r = syncReverse({ pluginDb, targetDb: store.file, apply: true, log: api.log })
+              if (!r.ok) api.log?.warn?.('[memory-grade] 反向同步失败：' + r.message)
+            } catch (e) { api.log?.warn?.('[memory-grade] 反向同步异常：' + e.message) }
+          }
+          reverseTimer = setInterval(doReverse, mins * 60000)
+          reverseTimer.unref?.()
+        }
       }
 
       // 消化收件箱：每天两次（4:10 和 16:10），错开内置整理那两趟，别撞车。
@@ -1272,7 +1356,9 @@ function collectFromChats() {
         if (!flow) return
         if (api.settings().enableFlow === false) return
         const chatId = String(info?.chatId || '')
-        if (!chatId || chatId.startsWith('system:')) return
+        // 2026-11-30：放行自驱的工作会话进流水，其余 system 后台仍挡。
+        const isAutotelic = chatId.startsWith('system:autotelic')
+        if (!chatId || (chatId.startsWith('system:') && !isAutotelic)) return
         const parts = []
         for (const seg of [].concat(message || [])) {
           if (!seg || typeof seg !== 'object') continue
@@ -1527,6 +1613,10 @@ api.on('prompt', (content, info) => {
     // 2026-11-20 爸爸定：运行时包一层 memory.add，写库前自动盖章。
     // 不改插件源码，插件升级也不影响。设置里 autoStamp 关掉就退回原版。
     let unwrapAdd = null
+    // 2026-11-30 修 wrap/status 误报：插件的 api.use/api.lazy 每次返回新 proxy，
+    // 打在对象上的 __stampWrapped 标记读不到（显示 false 其实接管成功了）。
+    // 改为模块 setup 作用域里自己记一个标志，跟插件 proxy 无关，绝对准。
+    let stampWrapped = false
     try {
       // 关键：必须用 api.use 拿原始对象。api.lazy 每次返回的是 bind 过的代理，改了没用。
       const memory = api.use?.('memory')
@@ -1538,6 +1628,10 @@ api.on('prompt', (content, info) => {
           // 2026-11-24：去重加固要用 store 查库里有没有像的旧条
           getStore: () => store,
         })
+        stampWrapped = !!unwrapAdd
+        // 跨 setup 上下文传状态：路由回调跟接管代码不在同一个闭包，
+        // 模块级变量读不到，用标记文件（所有上下文都能访问 api.dataDir）。
+        try { writeFileSync(api.dataDir('stamp-active.flag'), String(Date.now()), 'utf8') } catch { /* 写不了不影响接管 */ }
         api.log?.info?.('[memory-grade] 已接管 memory.add，写库前自动盖章')
       }
     } catch (error) {
@@ -1650,6 +1744,8 @@ api.on('prompt', (content, info) => {
       if (id === 'memory-grade') {
         try { unwrapAdd() } catch { /* 还原失败无所谓 */ }
         unwrapAdd = null
+        stampWrapped = false
+        try { unlinkSync(api.dataDir('stamp-active.flag')) } catch { /* 没有就算了 */ }
         if (unwrapRecallHint) { try { unwrapRecallHint() } catch (e) { /* 无所谓 */ } unwrapRecallHint = null }
       }
     })
@@ -1727,9 +1823,37 @@ api.on('prompt', (content, info) => {
         ok: true,
         hasMemory: !!m,
         hasAdd: !!(m && typeof m.add === 'function'),
-        wrapped: !!(m && m.__stampWrapped),
+        // 2026-11-30 修：跨 setup 上下文读标记文件（模块变量读不到、插件 proxy 标记也读不到）。
+        // 标记文件由接管成功时写、还原时删，跟日志「已接管 memory.add」一致。
+        wrapped: (() => { try { readFileSync(api.dataDir('stamp-active.flag'), 'utf8'); return true } catch { return false } })(),
         addName: m && m.add ? m.add.name : '',
         addStr: m && m.add ? String(m.add).slice(0, 80) : '',
+      }
+    }, { access: 'panel' })
+
+    // 2026-11-30 加：面板「快速设置 / 详细设置」读写接口。
+    // 白名单 = 全部设置项的 key（SETTINGS_DEFS），主人自己的面板，不外传。
+    const SETTLE_VIEW_KEYS = SETTINGS_DEFS.filter((s) => s && s.key).map((s) => s.key)
+    // 返回全部设置项定义（label/type/hint/options），给 panel 渲染「详细设置」全量清单
+    api.route('/settings/list', async () => ({ ok: true, items: SETTINGS_DEFS }), { access: 'panel' })
+    api.route('/settings/get', async () => {
+      const st = api.settings() || {}
+      const out = {}
+      for (const k of SETTLE_VIEW_KEYS) out[k] = st[k]
+      return { ok: true, values: out }
+    }, { access: 'panel' })
+    api.route('/settings/set', async (req) => {
+      if (!supportsRouteAccess) return writeBlocked()
+      const b = await api.core.http.body(req)
+      const clean = {}
+      for (const k of SETTLE_VIEW_KEYS) if (b && k in b) clean[k] = b[k]
+      if (!Object.keys(clean).length) return { ok: false, message: '没有可改的设置' }
+      if (typeof api.saveSettings !== 'function') return { ok: false, message: '这个版本不支持面板改设置' }
+      try {
+        api.saveSettings(clean)
+        return { ok: true, changed: Object.keys(clean) }
+      } catch (e) {
+        return { ok: false, message: '保存失败：' + e.message }
       }
     }, { access: 'panel' })
 
@@ -1789,6 +1913,40 @@ api.on('prompt', (content, info) => {
         return { ...r, pluginDb }
       } catch (error) {
         return { ok: false, message: '对账出错：' + error.message }
+      }
+    }, { access: 'panel' })
+
+    // 2026-11-30 ② 自驱流水提炼：?dry=1 只数有几条待提炼，?apply=1 才调模型写库。
+    api.route('/flow/digest', async (req) => {
+      if (!flow || !store) return { ok: false, message: '流水库或记忆库没开' }
+      const q = api.core?.http?.query?.(req) || {}
+      const apply = String(q.apply || '') === '1'
+      if (!supportsRouteAccess && apply) return writeBlocked()
+      const pending = (flow.loadAll() || []).filter(
+        (r) => r.digested !== 1 && String(r?.chatId || '').startsWith('system:autotelic'),
+      )
+      if (!apply) return { ok: true, dry: true, pending: pending.length }
+      try {
+        const r = await digestFlowToStore({ flow, api, store, log: api.log })
+        if (r.ok && r.added > 0) { try { store.reload?.() } catch { /* 不影响 */ } }
+        return { ...r, pending: pending.length }
+      } catch (error) {
+        return { ok: false, message: '提炼出错：' + error.message }
+      }
+    }, { access: 'panel' })
+
+    // 2026-11-30 ③ 反向同步：?dry=1（默认）只数，?apply=1 才写插件库。
+    api.route('/reverse/sync', async (req) => {
+      if (!store) return { ok: false, message: '记忆库没开' }
+      const pluginDb = findPluginDb(dataDir)
+      if (!pluginDb) return { ok: false, message: '没找到插件的 memory.sqlite' }
+      const q = api.core?.http?.query?.(req) || {}
+      const apply = String(q.apply || '') === '1'
+      if (!supportsRouteAccess && apply) return writeBlocked()
+      try {
+        return { ...syncReverse({ pluginDb, targetDb: store.file, apply, log: api.log }), pluginDb }
+      } catch (error) {
+        return { ok: false, message: '反向同步出错：' + error.message }
       }
     }, { access: 'panel' })
 
