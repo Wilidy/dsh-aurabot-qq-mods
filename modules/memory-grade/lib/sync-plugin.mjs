@@ -196,8 +196,10 @@ export function syncFromPlugin({ pluginDb, targetDb, log } = {}) {
  *
  * 只删同时满足这几条的，宁可少删绝不误删：
  *   1. 模块库里有、插件库里已经没有（孤儿）
- *   2. source === 'session'（聊天提炼的）——自驱 autotelic / 外部收录 / 知识 一律不碰
- *   3. 带 invalidAt 或 archivedAt（已经下架/归档）
+ *   2. source 是当初从插件库同步来的镜像：session / auto / tool
+ *      ——模块自产的 autotelic / abstract / knowledge / absorb / digest 一律不碰
+ *   3. session 还要带 invalidAt 或 archivedAt（已下架/归档）；
+ *      auto / tool 是直接被插件清掉的镜像，没有失效标记，插件库没了就跟着删。
  * 置顶的（pin）也不删。
  *
  * apply=true 才真删；删之前整条写进 dropped-*.jsonl 归档，随时能恢复。
@@ -238,8 +240,11 @@ export function reconcileDelete({ pluginDb, targetDb, apply = false, archiveDir 
       if (pluginIds.has(id)) continue
       let o
       try { o = JSON.parse(String(r.json)) } catch { continue }
-      if (String(o.source || '') !== 'session') continue
-      if (!(o.invalidAt || o.archivedAt)) continue
+      const source = String(o.source || '')
+      // 只认当初从插件库同步来的镜像来源；模块自产的一律不碰。
+      if (!(source === 'session' || source === 'auto' || source === 'tool')) continue
+      // session 要保持原口径（已下架/归档才删）；auto/tool 是直接被清的镜像，不需要失效标记。
+      if (source === 'session' && !(o.invalidAt || o.archivedAt)) continue
       if (o.pin) continue
       candidates.push({ id, json: String(r.json) })
     }
