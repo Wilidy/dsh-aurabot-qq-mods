@@ -1345,7 +1345,10 @@ function collectFromChats() {
               api.log?.warn?.(
                 '[memory-grade] 机密红线拦下一条：这个场合不能说家里的事（' + chatRl + '）',
               )
-              return null
+              // 甲方案：不再静默吞条——返回一条中性的可见提示，让用户当场知道被拦。
+              // 提示里不回显命中词、不复述原文，避免在非主人场合把隐私词又泄露出去。
+              // send 钩子返回消息段数组即替换发出（返回 null 才是吞掉）。
+              return [{ type: 'text', data: { text: '这条涉及隐私，没发出来' } }]
             }
           }
         }
