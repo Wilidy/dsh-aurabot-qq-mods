@@ -50,7 +50,7 @@ test('apply：删 auto/tool 孤儿，不碰模块自产/session有效/pin', () =
     s.put(s.M, 'orphan-auto', s.item('auto', { text: '被插件清掉的' }))
     s.put(s.M, 'orphan-tool', s.item('tool'))
     // 模块自产孤儿 → 不碰
-    s.put(s.M, 'self-auto', s.item('autotelic'))
+    s.put(s.M, 'self-auto', s.item('abstract'))
     s.put(s.M, 'self-knowledge', s.item('knowledge'))
     // session 孤儿但没失效标记 → 不碰（保持原口径）
     s.put(s.M, 'session-active', s.item('session'))

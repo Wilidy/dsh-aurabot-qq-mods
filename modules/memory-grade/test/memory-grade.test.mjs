@@ -370,7 +370,7 @@ test('对账删除过滤：非session、无下架标记、pin 三类都不进候
   const { dir, pluginDb, targetDb } = reconSetup()
   try {
     reconTarget(targetDb, {
-      'a-not-session': { source: 'autotelic', invalidAt: 1 },
+      'a-not-session': { source: 'abstract', invalidAt: 1 },
       'b-not-down': { source: 'session' },
       'c-pinned': { source: 'session', invalidAt: 1, pin: true },
       'd-knowledge': { source: 'knowledge', archivedAt: 1 },

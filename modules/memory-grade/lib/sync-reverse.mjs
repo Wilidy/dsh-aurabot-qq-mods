@@ -4,7 +4,7 @@
  * 模块里消化/盖章的自有记忆不回灌，聊天就看不到。所以要把模块的成果回写插件库。
  *
  * 规则（宁小勿大）：
- *  1) 模块独有且 source∈{autotelic,abstract,knowledge}：整条回灌（模块自己产的，聊天要能召回）
+ *  1) 模块独有且 source∈{abstract,knowledge}：整条回灌（模块自己产的，聊天要能召回）
  *     其余 source 不回灌——插件那边删了就是删了，绝不复活。
  *  2) 两边都有：只回灌白名单字段 cls / editedAt(及其 text/tags/importance)
  *  3) hits/lastHit/hitDays/__seq/lastHitDay/tierSince 一律保留插件值（插件是运行时新值）
@@ -19,7 +19,7 @@ const MODULE_FIELDS = ['cls', 'editedAt']
 const EDIT_FIELDS = ['editedAt', 'text', 'tags', 'importance']
 // 乙方案：只有模块自己产出的来源才允许反向写回插件库。
 // 其余 source 都是从插件同步过来或用户手动写的——插件那边删了就不该被复活。
-const REVERSE_SOURCES = new Set(['autotelic', 'abstract', 'knowledge'])
+const REVERSE_SOURCES = new Set(['abstract', 'knowledge'])
 const KEEP_BAK = 5
 const isReversable = (o) => REVERSE_SOURCES.has(String(o?.source || ''))
 

@@ -36,7 +36,6 @@ import { openStore } from './lib/store.mjs'
 import { openStoreSqlite, sqliteAvailable } from './lib/store-sqlite.mjs'
 import { strengthOf, stateOf, decay, purgeArchived } from './lib/forget.mjs'
 import { openFlow, renderRecent } from './lib/flow.mjs'
-import { digestFlowToStore } from './lib/digest-flow.mjs'
 import { syncReverse } from './lib/sync-reverse.mjs'
 /**
  * 把插件记忆库里「不是聊天得来的」那些抄进收件箱。
@@ -341,64 +340,14 @@ const SETTINGS_DEFS = [
       placeholder: '例如：小满',
     },
     {
-      key: 'enableFlow',
-      label: '② 实时大脑 · 记录开',
-      type: 'switch',
-      hint:
-        '实时大脑的第一半：把最近几天各会话的原话记下来，每条一进库就自动盖密级，让「刚才发生了什么」张口就来。关掉就完全不记。',
-    },
-    {
-      key: 'flowKeepDays',
-      label: '② 实时大脑 · 保留天数',
-      type: 'number',
-      hint:
-        '默认 3 天。超过这个天数的原话一律清掉，不管有没有提炼进总库。改完下一轮清理就按新天数来。',
-      placeholder: '3',
-    },
-    {
-      key: 'flowShare',
-      label: '② 实时大脑 · 注入开',
-      type: 'switch',
-      hint:
-        '实时大脑的第二半：每轮把别的会话刚发生的事带进上下文，用的是上面那份带密级的实时库。secret 的只在原会话里留，绝不跨会话带出去。建议先把「家里人叫什么」「家人 QQ」填好再打开，不然密级判不准。',
-    },
-    {
-      key: 'flowShareMinutes',
-      label: '② 实时大脑 · 回看分钟',
-      type: 'number',
-      hint:
-        '默认 180（3 小时）。只回看这段时间内还活跃的会话，不是把整天流水全塞进去。',
-      placeholder: '180',
-    },
-    {
-      key: 'flowShareChars',
-      label: '② 实时大脑 · 字数上限',
-      type: 'number',
-      hint:
-        '默认 600 字。超了截断，这是防止上下文被撑爆的最后一道闸。',
-      placeholder: '600',
-    },
-    {
-      key: 'enableGua',
-      label: '③ 盖章 · 顺便标八卦',
-      type: 'switch',
-      hint: '用乾坤震巽坎离艮兑八个字，给记忆标「是什么」和「怎么用」。只是分类标签，不参与检索排序。默认关。',
-    },
-    {
       key: 'autoStamp',
-      label: '③ 盖章 · 写库前自动盖',
+      label: '② 盖章 · 写库前自动盖',
       type: 'switch',
       hint: '开着的话，模块会把插件的写入入口包一层：写库前自动规整标签、补重要度。关掉就完全按插件的原样走，一个字不碰。默认开。',
     },
     {
-      key: 'cleanProfiles',
-      label: '③ 盖章 · 定时清档案',
-      type: 'switch',
-      hint: '开着的话，每天 4:30 扫一遍人物小档案，把混进去的「他要求我做什么」「他叮嘱过我什么」这类规矩句剔掉。默认开。',
-    },
-    {
       key: 'redLine',
-      label: '③ 盖章 · 机密红线（说出口前再拦一道）',
+      label: '② 盖章 · 机密红线（说出口前再拦一道）',
       type: 'switch',
       hint:
         '打开（默认）：跟主人私聊以外的地方，话里带家里身份就整条不发。' +
@@ -407,7 +356,7 @@ const SETTINGS_DEFS = [
     },
     {
       key: 'clsSelfCheck',
-      label: '③ 盖章 · 每小时自检密级',
+      label: '② 盖章 · 每小时自检密级',
       type: 'switch',
       hint:
         '每小时自己对一遍库，把密级和判定对不上的补回去。' +
@@ -415,10 +364,60 @@ const SETTINGS_DEFS = [
         '默认开。',
     },
     {
+      key: 'enableGua',
+      label: '② 盖章 · 顺便标八卦',
+      type: 'switch',
+      hint: '用乾坤震巽坎离艮兑八个字，给记忆标「是什么」和「怎么用」。只是分类标签，不参与检索排序。默认关。',
+    },
+    {
       key: 'expireScan',
-      label: '③ 盖章 · 每天标过期',
+      label: '② 盖章 · 每天标过期',
       type: 'switch',
       hint: '开着的话，每天 4:20 扫一遍，把过了保质期的记忆补上有效期，召回时会自动加「当时：」。默认开。',
+    },
+    {
+      key: 'cleanProfiles',
+      label: '② 盖章 · 定时清档案',
+      type: 'switch',
+      hint: '开着的话，每天 4:30 扫一遍人物小档案，把混进去的「他要求我做什么」「他叮嘱过我什么」这类规矩句剔掉。默认开。',
+    },
+    {
+      key: 'enableFlow',
+      label: '③ 实时大脑 · 记录开',
+      type: 'switch',
+      hint:
+        '实时大脑的第一半：把最近几天各会话的原话记下来，每条一进库就自动盖密级，让「刚才发生了什么」张口就来。关掉就完全不记。',
+    },
+    {
+      key: 'flowKeepDays',
+      label: '③ 实时大脑 · 保留天数',
+      type: 'number',
+      hint:
+        '默认 3 天。超过这个天数的原话一律清掉，不管有没有提炼进总库。改完下一轮清理就按新天数来。',
+      placeholder: '3',
+    },
+    {
+      key: 'flowShare',
+      label: '③ 实时大脑 · 注入开',
+      type: 'switch',
+      hint:
+        '实时大脑的第二半：每轮把别的会话刚发生的事带进上下文，用的是上面那份带密级的实时库。secret 的只在原会话里留，绝不跨会话带出去。建议先把「家里人叫什么」「家人 QQ」填好再打开，不然密级判不准。',
+    },
+    {
+      key: 'flowShareMinutes',
+      label: '③ 实时大脑 · 回看分钟',
+      type: 'number',
+      hint:
+        '默认 180（3 小时）。只回看这段时间内还活跃的会话，不是把整天流水全塞进去。',
+      placeholder: '180',
+    },
+    {
+      key: 'flowShareChars',
+      label: '③ 实时大脑 · 字数上限',
+      type: 'number',
+      hint:
+        '默认 600 字。超了截断，这是防止上下文被撑爆的最后一道闸。',
+      placeholder: '600',
     },
     {
       key: 'autoCollect',
@@ -540,28 +539,8 @@ const SETTINGS_DEFS = [
           '换引擎不会丢数据——切到 sqlite 时会自动把现有 memory.json 搬过去；切回 JSON 则继续读原来的 memory.json。',
       },
     {
-      key: 'flowDigestMode',
-      label: '⑦ 双向 · 自驱流水提炼',
-      type: 'select',
-      default: 'off',
-      options: [
-        { value: 'off', label: '关（默认）' },
-        { value: 'manual', label: '只在面板手动点' },
-        { value: 'auto', label: '自动定时' },
-      ],
-      hint: '把自驱工作会话的思考，定期整理成记忆写进模块总库。默认关；想用先在面板手动点验证。',
-    },
-    {
-      key: 'flowDigestMinutes',
-      label: '⑦ 双向 · 提炼频率（分钟）',
-      type: 'number',
-      default: 60,
-      hint: '自动提炼时多久跑一次，最小 5 分钟，默认 60。',
-      placeholder: '60',
-    },
-    {
       key: 'reverseMode',
-      label: '⑦ 双向 · 反向写回插件库',
+      label: '⑥ 双向 · 反向写回插件库',
       type: 'select',
       default: 'off',
       options: [
@@ -569,11 +548,11 @@ const SETTINGS_DEFS = [
         { value: 'manual', label: '只在面板手动点' },
         { value: 'auto', label: '自动定时' },
       ],
-      hint: '把模块总库里消化/盖章的成果写回插件库，这样聊天召回才看得到。默认关。',
+      hint: '把模块总库里自己消化、整理出来的记忆（知识沉淀等）写回插件库，这样聊天召回才看得到。盖章的密级是写库时就直接补进插件库的，不用开这个。默认关。',
     },
     {
       key: 'reverseMinutes',
-      label: '⑦ 双向 · 反向写回频率（分钟）',
+      label: '⑥ 双向 · 反向写回频率（分钟）',
       type: 'number',
       default: 60,
       hint: '自动反向写回时多久跑一次，最小 5 分钟，默认 60。',
@@ -586,7 +565,7 @@ export default {
   name: '记忆总库',
   version: '2.1.6',
   api: 1,
-  description: '存记忆、判密级、贴标签、算时效，还能顺手标八卦。写库前自动盖章；遗忘只标时效、休眠归档不真删，真要删得手动对账——插件库里删了的，对账时这边跟着删（删前整条归档），绝不自动删。带实时大脑记各会话近况、按密级注入；过目不忘让知识类永不淡；自驱思考能提炼进总库，再双向写回插件库让聊天召回得到。东西全在自己机器上，不联网、不外传。',
+  description: '存记忆、判密级、贴标签、算时效，还能顺手标八卦。写库前自动盖章；遗忘只标时效、休眠归档不真删，真要删得手动对账——插件库里删了的，对账时这边跟着删（删前整条归档），绝不自动删。带实时大脑记各会话近况、按密级注入；过目不忘让知识类永不淡；模块自己消化整理的成果能双向写回插件库，让聊天召回得到。东西全在自己机器上，不联网、不外传。',
   panel: 'panel.js',
   settings: SETTINGS_DEFS,
 
@@ -627,8 +606,6 @@ export default {
     autoStamp: true,
     cleanProfiles: true,
     // 2026-11-30 双向：默认全关，框架会把缺的键补进 config
-    flowDigestMode: 'off',
-    flowDigestMinutes: 60,
     reverseMode: 'off',
     reverseMinutes: 60,
   },
@@ -739,7 +716,6 @@ export default {
     let profileTimer = null
     let flowPruneTimer = null
     let clsCheckTimer = null
-    let flowDigestTimer = null  // 2026-11-30 自驱流水提炼进总库
     let reverseTimer = null     // 2026-11-30 模块库反向写回插件库
     const lastCollectAt = new Map()
     const recentLines = new Map()
@@ -755,7 +731,6 @@ export default {
       if (profileTimer) { clearInterval(profileTimer); profileTimer = null }
       if (flowPruneTimer) { clearInterval(flowPruneTimer); flowPruneTimer = null }
       if (clsCheckTimer) { clearInterval(clsCheckTimer); clsCheckTimer = null }
-      if (flowDigestTimer) { clearInterval(flowDigestTimer); flowDigestTimer = null }
       if (reverseTimer) { clearInterval(reverseTimer); reverseTimer = null }
     }
 
@@ -837,21 +812,7 @@ export default {
         setTimeout(() => { try { doSync() } catch { /* 下次再来 */ } }, 20000)?.unref?.()
       }
 
-      // 2026-11-30 ② 自驱流水提炼进总库：默认关，auto 才定时跑。
-      // manual=只在面板点；off=完全不跑。model 调用走 api.ask，失败不标记下次重试。
-      const digestMode = String(st.flowDigestMode || 'off')
-      if (flow && store && digestMode === 'auto') {
-        const mins = Math.max(5, Number(st.flowDigestMinutes) || 60)
-        const doDigest = () => {
-          digestFlowToStore({ flow, api, store, log: api.log })
-            .catch((e) => api.log?.warn?.('[memory-grade] 自驱流水提炼异常：' + e.message))
-        }
-        flowDigestTimer = setInterval(doDigest, mins * 60000)
-        flowDigestTimer.unref?.()
-        setTimeout(() => { try { doDigest() } catch { /* 下次 */ } }, 60000)?.unref?.()
-      }
-
-      // 2026-11-30 ③ 模块库反向写回插件库：默认关，auto 才定时跑。
+      // 2026-11-30 模块库反向写回插件库：默认关，auto 才定时跑。
       if (store) {
         const revMode = String(st.reverseMode || 'off')
         if (revMode === 'auto') {
@@ -1345,10 +1306,7 @@ function collectFromChats() {
               api.log?.warn?.(
                 '[memory-grade] 机密红线拦下一条：这个场合不能说家里的事（' + chatRl + '）',
               )
-              // 甲方案：不再静默吞条——返回一条中性的可见提示，让用户当场知道被拦。
-              // 提示里不回显命中词、不复述原文，避免在非主人场合把隐私词又泄露出去。
-              // send 钩子返回消息段数组即替换发出（返回 null 才是吞掉）。
-              return [{ type: 'text', data: { text: '这条涉及隐私，没发出来' } }]
+              return null
             }
           }
         }
@@ -1359,9 +1317,7 @@ function collectFromChats() {
         if (!flow) return
         if (api.settings().enableFlow === false) return
         const chatId = String(info?.chatId || '')
-        // 2026-11-30：放行自驱的工作会话进流水，其余 system 后台仍挡。
-        const isAutotelic = chatId.startsWith('system:autotelic')
-        if (!chatId || (chatId.startsWith('system:') && !isAutotelic)) return
+        if (!chatId || chatId.startsWith('system:')) return
         const parts = []
         for (const seg of [].concat(message || [])) {
           if (!seg || typeof seg !== 'object') continue
@@ -1919,26 +1875,7 @@ api.on('prompt', (content, info) => {
       }
     }, { access: 'panel' })
 
-    // 2026-11-30 ② 自驱流水提炼：?dry=1 只数有几条待提炼，?apply=1 才调模型写库。
-    api.route('/flow/digest', async (req) => {
-      if (!flow || !store) return { ok: false, message: '流水库或记忆库没开' }
-      const q = api.core?.http?.query?.(req) || {}
-      const apply = String(q.apply || '') === '1'
-      if (!supportsRouteAccess && apply) return writeBlocked()
-      const pending = (flow.loadAll() || []).filter(
-        (r) => r.digested !== 1 && String(r?.chatId || '').startsWith('system:autotelic'),
-      )
-      if (!apply) return { ok: true, dry: true, pending: pending.length }
-      try {
-        const r = await digestFlowToStore({ flow, api, store, log: api.log })
-        if (r.ok && r.added > 0) { try { store.reload?.() } catch { /* 不影响 */ } }
-        return { ...r, pending: pending.length }
-      } catch (error) {
-        return { ok: false, message: '提炼出错：' + error.message }
-      }
-    }, { access: 'panel' })
-
-    // 2026-11-30 ③ 反向同步：?dry=1（默认）只数，?apply=1 才写插件库。
+    // 2026-11-30 反向同步：?dry=1（默认）只数，?apply=1 才写插件库。
     api.route('/reverse/sync', async (req) => {
       if (!store) return { ok: false, message: '记忆库没开' }
       const pluginDb = findPluginDb(dataDir)

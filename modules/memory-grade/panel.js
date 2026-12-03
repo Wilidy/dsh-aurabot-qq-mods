@@ -1,4 +1,4 @@
-// 记忆总库面板：收件箱 + 消化记录 + 判定规则速查。
+// 记忆总库面板：记忆库(查/筛/改) + 收件箱 + 消化记录 + 自动盖章 + 对账 + 双向写回 + 实时大脑。
 // 契约同其他模块：整份源码给面板执行（React/h/ui/call 四个入参），最后 return 一个组件函数。
 // call('/path') 走 /ext/memory-grade/<path>，和 index.mjs 里 api.route 注册的对上。
 
@@ -20,9 +20,7 @@ return function MemoryGradePanel({ toast }) {
   // 2026-11-29 加：对标插件总库的对账删除
   const [recon, setRecon] = React.useState(null)
   const [reconBusy, setReconBusy] = React.useState('')
-  // 2026-11-30 加：自驱流水提炼 + 反向写回插件库
-  const [digest, setDigest] = React.useState(null)
-  const [digestBusy, setDigestBusy] = React.useState('')
+  // 2026-11-30 加：反向写回插件库
   const [rev, setRev] = React.useState(null)
   const [revBusy, setRevBusy] = React.useState('')
 
@@ -176,23 +174,9 @@ return function MemoryGradePanel({ toast }) {
     setReconBusy('')
   }
 
-  // 2026-11-30 加：自驱流水提炼，dry 数条数、apply 才调模型写库
-  const runDigest = async (apply) => {
-    if (apply && !window.confirm('提炼自驱流水？会调模型整理成记忆写进模块总库。确定继续？')) return
-    setDigestBusy(apply ? 'apply' : 'dry')
-    try {
-      const r = await call('/flow/digest' + (apply ? '?apply=1' : '?dry=1'))
-      setDigest(r)
-      if (!r.ok) toast(r.message || '提炼出错', 'err')
-      else if (apply) toast(r.added ? ('写成 ' + r.added + ' 条记忆') : '没提炼出新东西', 'ok')
-      else toast('有 ' + r.pending + ' 条自驱流水待提炼', 'ok')
-    } catch (e) { toast(e.message, 'err') }
-    setDigestBusy('')
-  }
-
   // 2026-11-30 加：反向写回插件库，dry 数条数、apply 才写
   const runRev = async (apply) => {
-    if (apply && !window.confirm('写回插件库？会把模块独有的记忆和盖章写回去，写前自动备份。确定继续？')) return
+    if (apply && !window.confirm('写回插件库？会把模块自己整理、消化出来的记忆写回去，写前自动备份。确定继续？')) return
     setRevBusy(apply ? 'apply' : 'dry')
     try {
       const r = await call('/reverse/sync' + (apply ? '?apply=1' : '?dry=1'))
@@ -241,7 +225,6 @@ return function MemoryGradePanel({ toast }) {
           style: { width: 110 },
         },
           h('option', { value: '' }, '全部来源'),
-          h('option', { value: 'autotelic' }, '自驱'),
           h('option', { value: 'session' }, '聊天'),
           h('option', { value: 'event' }, '事件'),
           h('option', { value: 'absorb' }, '外部收录'),
@@ -387,11 +370,11 @@ return function MemoryGradePanel({ toast }) {
     h(FoldCard, {
       id: 'reconcile',
       title: '对账清理',
-      desc: '清掉插件库里已经没有、又已下架的聊天记忆。自驱数据不碰。',
+      desc: '清掉插件库里已经没有、又已下架的聊天记忆。置顶数据不碰。',
     },
       h('div', { className: 'ab-small', style: { lineHeight: 1.8 } },
         h('div', { className: 'ab-muted', style: { marginBottom: 8 } },
-          '规则：只清「插件已没有 + 聊天来源(session) + 带下架标记(invalidAt/archivedAt)」的，置顶和自驱数据一律不碰。删前整条写进 dropped-*.jsonl 归档，能恢复。不挂定时，只有手动点才删。'),
+          '规则：只清「插件已没有 + 聊天来源(session) + 带下架标记(invalidAt/archivedAt)」的，置顶数据一律不碰。删前整条写进 dropped-*.jsonl 归档，能恢复。不挂定时，只有手动点才删。'),
         h('div', { className: 'ab-flex', style: { gap: 8, flexWrap: 'wrap' } },
           h(ui.Btn, { small: true, onClick: () => runRecon(false), disabled: reconBusy !== '' },
             reconBusy === 'dry' ? '查着呢…' : '检查能清哪些（只预览）'),
@@ -406,28 +389,16 @@ return function MemoryGradePanel({ toast }) {
                 : '出错：' + (recon.message || '未知'))
           : null)),
 
-    // ---- 自驱流水提炼 + 反向写回（2026-11-30 加）----
+    // ---- 反向写回插件库（2026-11-30 加）----
     h(FoldCard, {
       id: 'bidir',
-      title: '自驱提炼与双向同步',
-      desc: '把自驱思考提炼成记忆，再把模块成果写回插件库，让聊天召回得到。',
+      title: '反向写回插件库',
+      desc: '把模块自己消化整理的成果写回插件库，让聊天召回得到。盖章的密级写库时就补进插件库了，不靠这个。',
     },
       h('div', { className: 'ab-small', style: { lineHeight: 1.8 } },
         h('div', { className: 'ab-muted', style: { marginBottom: 8 } },
-          '自动开关和频率在「设置」里改（⑦ 双向那组）：提炼/反向各有 关/手动/自动 三档，默认都关。这里是手动验证用的，点一下才算数。'),
-        h('div', { className: 'ab-muted', style: { marginBottom: 6 } }, '① 自驱流水 → 模块总库'),
-        h('div', { className: 'ab-flex', style: { gap: 8, flexWrap: 'wrap', marginBottom: 10 } },
-          h(ui.Btn, { small: true, onClick: () => runDigest(false), disabled: digestBusy !== '' },
-            digestBusy === 'dry' ? '查着呢…' : '检查待提炼（只预览）'),
-          h(ui.Btn, { small: true, onClick: () => runDigest(true), disabled: digestBusy !== '' },
-            digestBusy === 'apply' ? '提炼中…' : '提炼并写入')),
-        digest
-          ? h('div', { className: 'ab-muted', style: { marginBottom: 8 } },
-              digest.ok
-                ? (digest.dry ? '待提炼 ' + digest.pending + ' 条（只预览）' : '写成 ' + digest.added + ' 条记忆')
-                : '出错：' + (digest.message || '未知'))
-          : null,
-        h('div', { className: 'ab-muted', style: { marginBottom: 6 } }, '② 模块总库 → 插件库（只回灌字段和独有记忆，不碰召回统计）'),
+          '自动开关和频率在「设置」里改（双向写回那组）：关/手动/自动 三档，默认关。这里是手动验证用的，点一下才算数。'),
+        h('div', { className: 'ab-muted', style: { marginBottom: 6 } }, '模块总库 → 插件库（只回灌字段和独有记忆，不碰召回统计）'),
         h('div', { className: 'ab-flex', style: { gap: 8, flexWrap: 'wrap' } },
           h(ui.Btn, { small: true, onClick: () => runRev(false), disabled: revBusy !== '' },
             revBusy === 'dry' ? '查着呢…' : '检查能回灌（只预览）'),
@@ -507,7 +478,7 @@ return function MemoryGradePanel({ toast }) {
     },
       h('div', { className: 'ab-small ab-muted', style: { lineHeight: 1.8 } },
         '记忆写进来的时候，自动判密级（能不能往外说）、贴标签（是哪一类）、算时效（多久之后算「当时」）。',
-        h('br'), '置顶注入、当前时间、短句检索、实时大脑、去重加固、过目不忘——原来分散在插件补丁里，现在都收拢到模块这边，插件升级冲不掉。',
+        h('br'), '置顶注入、当前时间、短句检索、实时大脑、去重加固、过目不忘、双向写回——原来分散在插件补丁里，现在都收拢到模块这边，插件升级冲不掉。',
         h('br'), h('br'),
         '· 密级三档：secret（只能和主人私聊说）/ internal（内部）/ public（能公开）；',
         h('br'), '· 过了保质期不删，只标「当时：」，该想起来还是想得起来；',

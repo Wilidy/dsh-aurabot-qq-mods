@@ -197,7 +197,7 @@ export function syncFromPlugin({ pluginDb, targetDb, log } = {}) {
  * 只删同时满足这几条的，宁可少删绝不误删：
  *   1. 模块库里有、插件库里已经没有（孤儿）
  *   2. source 是当初从插件库同步来的镜像：session / auto / tool
- *      ——模块自产的 autotelic / abstract / knowledge / absorb / digest 一律不碰
+ *      ——模块自产的 abstract / knowledge / absorb / digest 一律不碰
  *   3. session 还要带 invalidAt 或 archivedAt（已下架/归档）；
  *      auto / tool 是直接被插件清掉的镜像，没有失效标记，插件库没了就跟着删。
  * 置顶的（pin）也不删。
