@@ -1983,6 +1983,9 @@ api.on('prompt', (content, info) => {
       }
       return {
         ok: true, at: new Date().toISOString(), total, cls,
+        // 2026-12-06 爸爸指出：没盖章本就是异常（设计是写入即盖章），不能只当中性统计项。
+        // 面板据此把 ungraded 标红提示，别让它悄悄躺着不报。
+        ungraded_bad: cls.ungraded,
         graded_wrong: gradedWrong.length, sample_wrong: gradedWrong.slice(0, 5),
         imp_bad: impBad.length, sample_imp: impBad.slice(0, 5),
         know_bad: knowBad.length, sample_know: knowBad.slice(0, 5),
@@ -2006,11 +2009,11 @@ api.on('prompt', (content, info) => {
       const changes = []
       for (const it of rows) {
         if (it.invalidAt || it.state === 'archived') continue
-        if (!it.cls) continue // 没盖章的不补，保持原样（那是插件自己写的）
         const should = (g && typeof g.classify === 'function')
           ? g.classify({ text: it.text, tags: it.tags, chatId: it.chatId, pin: it.pin })
           : null
-        if (should && it.cls !== should) changes.push({ id: it.id, have: it.cls, should })
+        // 2026-12-06 爸爸定：没盖章也是异常（设计是写入即盖章），空密级补上=往里填，不算往下压。
+        if (should && it.cls !== should) changes.push({ id: it.id, have: it.cls || '(空)', should })
       }
       if (!changes.length) return { ok: true, changed: 0, backup: '' }
       // 写前备份整库（json/sqlite 都备）。拿不到路径就拒绝写库，绝不"跳过备份还继续改"。
