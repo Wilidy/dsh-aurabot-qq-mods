@@ -15,7 +15,7 @@
  * 作者：分享者  ·  许可：MIT
  */
 
-import { readFileSync, readdirSync, writeFileSync, statSync, unlinkSync, copyFileSync } from 'node:fs'
+import { readFileSync, readdirSync, writeFileSync, statSync, unlinkSync, copyFileSync, existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 // node:sqlite 是实验性 API，取不到就退回读不了——只影响「抄外部记忆」这一步，不影响别的。
 let sqliteModule = null
@@ -630,6 +630,7 @@ export default {
     // 填了 ownerKey 就再分一层子目录，避免多个角色串数据
     let store = null
     let dataDir = ''
+    let storeEngine = 'json'
     try {
       const own = String(api.settings().ownerKey || '').trim()
       const dir = own
@@ -653,6 +654,7 @@ export default {
         }
       }
       if (!store) store = openStore(dir)
+      storeEngine = engine
       api.log?.info?.('[memory-grade] 记忆库引擎：' + engine)
       if (own) api.log?.info?.('[memory-grade] 记忆库目录：' + dir)
     } catch (error) {
@@ -2011,15 +2013,20 @@ api.on('prompt', (content, info) => {
         if (should && it.cls !== should) changes.push({ id: it.id, have: it.cls, should })
       }
       if (!changes.length) return { ok: true, changed: 0, backup: '' }
-      // 写前备份整库
+      // 写前备份整库（json/sqlite 都备）。拿不到路径就拒绝写库，绝不"跳过备份还继续改"。
       let backup = ''
       try {
-        const src = store.file
-        if (src) {
-          const bak = src + '.bak-recheck-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16)
-          copyFileSync(src, bak)
-          backup = bak
+        let src = store.file
+        if (!src || !existsSync(src)) {
+          // 兜底：按当前引擎拼出数据文件路径
+          const dir = String(dataDir || '').trim()
+          if (!dir) return { ok: false, message: '拿不到记忆库路径，没写库' }
+          src = join(dir, storeEngine === 'sqlite' ? 'memory.sqlite' : 'memory.json')
         }
+        if (!src || !existsSync(src)) return { ok: false, message: '记忆库文件不存在，没写库：' + src }
+        const bak = src + '.bak-recheck-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16)
+        copyFileSync(src, bak)
+        backup = bak
       } catch (e) {
         return { ok: false, message: '备份失败，没写库：' + String(e?.message || e) }
       }
