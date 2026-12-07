@@ -356,12 +356,22 @@ const SETTINGS_DEFS = [
     },
     {
       key: 'clsSelfCheck',
-      label: '② 盖章 · 每小时自检密级',
+      label: '② 盖章 · 定时自检密级',
       type: 'switch',
       hint:
-        '每小时自己对一遍库，把密级和判定对不上的补回去。' +
+        '定时自己对一遍库，把密级和判定对不上的补回去。' +
         '补密级那步是异步的，失败只写日志不重试，靠这个兜底不让它攒着。' +
-        '默认开。',
+        '默认开。频率见下一项。',
+    },
+    {
+      key: 'clsCheckEveryMin',
+      label: '② 盖章 · 自检间隔(分钟)',
+      type: 'number',
+      hint:
+        '多久自检补章一次。默认 10 分钟。' +
+        'event(浏览经历)走插件内部写入、绕过写库盖章，靠这个兜底；' +
+        '间隔太长会让空章攒到 daily 检查时还没补上。太短会跟插件写库抢锁，10 分钟够。',
+      placeholder: '10',
     },
     {
       key: 'enableGua',
@@ -601,7 +611,8 @@ export default {
     trivialImportance: 0.1, // 碎片压到多少
     redLine: true, // 机密红线：非主人场合带家里身份就整条拦下
     neverForget: true,
-    clsSelfCheck: true, // 每小时自检密级 // 过目不忘：知识类重要度一直保持 0.6 以上
+    clsSelfCheck: true, // 定时自检密级（兜底补 event 等绕过写库盖章的空章）
+    clsCheckEveryMin: 10, // 自检间隔，默认 10 分钟（原固定 1 小时太长，空章攒到 daily 还没补）
     inboxKeepDays: 30, // 收件箱归档保留天数，超了自动删
     bakKeepDays: 7, // .bak 备份保留天数，超了自动删
     autoStamp: true,
@@ -919,6 +930,8 @@ export default {
     // 那条已经修了，但补密级本身是异步的，失败只写日志不重试。
     // 这里每小时自己对一遍库，把密级和判定对不上的补回去——兜底，不让它攒着。
     if (st.clsSelfCheck !== false) {
+      const checkMin = Number(st.clsCheckEveryMin)
+      const checkEvery = Number.isFinite(checkMin) && checkMin > 0 ? checkMin : 10
       clsCheckTimer = setInterval(
         () => {
           try {
@@ -963,7 +976,7 @@ export default {
             api.log?.warn?.('[memory-grade] 密级自检失败：' + error.message)
           }
         },
-        60 * 60 * 1000,
+        checkEvery * 60 * 1000,
       )
       clsCheckTimer.unref?.()
     }
