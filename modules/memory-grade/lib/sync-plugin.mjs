@@ -250,6 +250,20 @@ export function reconcileDelete({ pluginDb, targetDb, apply = false, archiveDir 
     }
 
     const result = { ok: true, matches: candidates.length, removed: 0, archive: '', dry: !apply }
+    // dry 预览时把候选详情带出来给面板显示（只预览、不落盘；apply 时不带，避免重复）。
+    if (!apply) {
+      result.items = candidates.map((c) => {
+        let o = {}
+        try { o = JSON.parse(c.json) } catch {}
+        return {
+          id: c.id,
+          cls: String(o.cls || ''),
+          source: String(o.source || ''),
+          chatId: String(o.chatId || ''),
+          text: String(o.text || '').slice(0, 120),
+        }
+      })
+    }
     if (!apply || candidates.length === 0) {
       result.removed = 0
       return result
