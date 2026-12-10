@@ -47,6 +47,9 @@ function normalizeForCompare(jsonStr) {
     delete d.hitDays
     delete d.lastHit
     delete d._lastHitDay
+    // 2026-12-10 #498：cls 是总库自己补的，插件源库没有。
+    // 比对"源内容变没变"时要忽略 cls，否则已补的 cls 会让它俩永远不等、反复重写。
+    delete d.cls
     return JSON.stringify(d)
   } catch {
     return jsonStr
@@ -63,8 +66,26 @@ function normalizeForCompare(jsonStr) {
  * @param {object} [opts.log]
  * @returns {{ ok: boolean, added: number, updated: number, total: number, message?: string }}
  */
-export function syncFromPlugin({ pluginDb, targetDb, log } = {}) {
+export function syncFromPlugin({ pluginDb, targetDb, log, gradeJson } = {}) {
   if (!pluginDb || !targetDb) return { ok: false, added: 0, updated: 0, total: 0, message: '没给路径' }
+
+  // 2026-12-10 issue #498：镜像条目原样抄进总库时没有密级。
+  // 只填 cls 空位，不重判、不覆盖插件已有的密级；判级复用模块现成的 grader（由调用处传入）。
+  // 没传 gradeJson（或判不出来）就保持原样，绝不让同步因此失败。
+  const fillCls = (raw) => {
+    if (typeof gradeJson !== 'function') return raw
+    let d
+    try { d = JSON.parse(String(raw)) } catch { return raw }
+    if (d && typeof d === 'object' && !d.cls) {
+      let cls = ''
+      try { cls = String(gradeJson(d) || '').trim() } catch {}
+      if (cls) {
+        d.cls = cls
+        try { return JSON.stringify(d) } catch { return raw }
+      }
+    }
+    return raw
+  }
 
   // 2026-11-27 修：JSON 后端下 targetDb 是 memory.json，被当 sqlite 打开会报
   // "file is not a database"。同步功能是给 sqlite 后端用的，JSON 后端跳过即可。
@@ -145,12 +166,12 @@ export function syncFromPlugin({ pluginDb, targetDb, log } = {}) {
       for (const it of srcItems) {
         const old = existing.get(it.id)
         if (old === undefined) {
-          // 新的一条，直接抄
-          put.run(it.id, it.json)
+          // 新的一条，抄进来（顺手补 cls 空位，#498）
+          put.run(it.id, fillCls(it.json))
           added++
         } else if (normalizeForCompare(old) !== normalizeForCompare(it.json)) {
-          // 内容真的变了才写
-          put.run(it.id, it.json)
+          // 内容真的变了才写（顺手补 cls 空位，#498）
+          put.run(it.id, fillCls(it.json))
           updated++
         } else {
           unchanged++
@@ -250,6 +271,20 @@ export function reconcileDelete({ pluginDb, targetDb, apply = false, archiveDir 
     }
 
     const result = { ok: true, matches: candidates.length, removed: 0, archive: '', dry: !apply }
+    // dry 预览时把候选详情带出来给面板显示（只预览、不落盘；apply 时不带，避免重复）。
+    if (!apply) {
+      result.items = candidates.map((c) => {
+        let o = {}
+        try { o = JSON.parse(c.json) } catch {}
+        return {
+          id: c.id,
+          cls: String(o.cls || ''),
+          source: String(o.source || ''),
+          chatId: String(o.chatId || ''),
+          text: String(o.text || '').slice(0, 120),
+        }
+      })
+    }
     if (!apply || candidates.length === 0) {
       result.removed = 0
       return result
