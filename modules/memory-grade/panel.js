@@ -452,9 +452,18 @@ return function MemoryGradePanel({ toast }) {
         recon
           ? h('div', { className: 'ab-muted', style: { marginTop: 8 } },
               recon.ok
-                ? (recon.dry
-                    ? '能清 ' + recon.matches + ' 条（只是预览，没动库）'
-                    : '清了 ' + recon.removed + ' 条' + (recon.archive ? '，归档 ' + recon.archive.split(/[\\/]/).pop() : ''))
+                ? h('div', null,
+                    h('div', null, recon.dry
+                      ? '能清 ' + recon.matches + ' 条（只是预览，没动库）'
+                      : '清了 ' + recon.removed + ' 条' + (recon.archive ? '，归档 ' + recon.archive.split(/[\\/]/).pop() : '')),
+                    recon.dry && Array.isArray(recon.items) && recon.items.length
+                      ? h('div', { style: { marginTop: 6, maxHeight: 240, overflow: 'auto' } },
+                          recon.items.map((it, i) =>
+                            h('div', { key: it.id || i, style: { marginBottom: 6, padding: '4px 6px', borderLeft: '2px solid #8ab', background: 'rgba(128,160,180,.08)' } },
+                              h('div', { style: { fontSize: 11, opacity: .75 } },
+                                (it.cls || '未分级') + ' · ' + (it.source || '-') + ' · ' + it.id + (it.chatId ? ' · ' + it.chatId : '')),
+                              h('div', null, it.text))))
+                      : null)
                 : '出错：' + (recon.message || '未知'))
           : null)),
 
