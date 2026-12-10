@@ -47,6 +47,9 @@ function normalizeForCompare(jsonStr) {
     delete d.hitDays
     delete d.lastHit
     delete d._lastHitDay
+    // 2026-12-10 #498：cls 是总库自己补的，插件源库没有。
+    // 比对"源内容变没变"时要忽略 cls，否则已补的 cls 会让它俩永远不等、反复重写。
+    delete d.cls
     return JSON.stringify(d)
   } catch {
     return jsonStr
@@ -64,10 +67,33 @@ function normalizeForCompare(jsonStr) {
  * @returns {{ ok: boolean, added: number, updated: number, total: number, message?: string }}
  */
 /**
- * JSON 后端：把插件 sqlite 里的条目按 id 合并进模块的 JSON 库。
- * 只读打开插件库，不动它一个字。
+ * 2026-12-10 #498：镜像条目原样抄进总库时没有密级。
+ * 只填 cls 空位，不重判、不覆盖插件已有的密级；判级复用模块现成的 grader（由调用处传入）。
+ * 没传 gradeJson（或判不出来）就保持原样，绝不让同步因此失败。
+ * sqlite 后端和 JSON 后端共用这一个。
  */
-function syncIntoJsonStore({ pluginDb, store, log }) {
+function makeFillCls(gradeJson) {
+  return (raw) => {
+    if (typeof gradeJson !== 'function') return raw
+    let d
+    try { d = JSON.parse(String(raw)) } catch { return raw }
+    if (d && typeof d === 'object' && !d.cls) {
+      let cls = ''
+      try { cls = String(gradeJson(d) || '').trim() } catch {}
+      if (cls) {
+        d.cls = cls
+        try { return JSON.stringify(d) } catch { return raw }
+      }
+    }
+    return raw
+  }
+}
+
+/**
+ * JSON 后端：把插件 sqlite 里的条目按 id 合并进模块的 JSON 库。
+ * 只读打开插件库，不动它一个字。同步进来的镜像条目同样补 cls 空位（#498）。
+ */
+function syncIntoJsonStore({ pluginDb, store, log, gradeJson }) {
   let src
   try {
     src = new DatabaseSync(pluginDb, { readOnly: true })
@@ -75,10 +101,25 @@ function syncIntoJsonStore({ pluginDb, store, log }) {
     return { ok: false, added: 0, updated: 0, total: 0, message: '打不开插件库：' + error.message }
   }
   try {
+    const fillCls = makeFillCls(gradeJson)
     const items = []
     for (const r of src.prepare('SELECT id, json FROM items').all()) {
       try {
-        items.push(JSON.parse(String(r.json)))
+        const d = JSON.parse(String(r.json))
+        if (!d || typeof d !== 'object') continue
+        // 只填空位，不覆盖已有密级；真名/QQ 仍由判级函数按设置判断
+        if (!d.cls) {
+          const filled = fillCls(String(r.json))
+          try {
+            const withCls = JSON.parse(filled)
+            d.cls = withCls.cls
+          } catch {}
+        }
+        // 2026-12-10 合并修：插件 json 里不带 id，但 store.importItems 靠 id 去重。
+        // 上游 #486 的 syncIntoJsonStore 直接 push(json) 把 id 丢了，导致 importItems
+        // 里 `if (!raw.id) continue` 全跳过、JSON 后端同步其实没生效。这里把 sqlite 的 id 塞回去。
+        d.id = String(r.id)
+        items.push(d)
       } catch {
         /* 坏行跳过 */
       }
@@ -99,8 +140,10 @@ function syncIntoJsonStore({ pluginDb, store, log }) {
   }
 }
 
-export function syncFromPlugin({ pluginDb, targetDb, store, log } = {}) {
+export function syncFromPlugin({ pluginDb, targetDb, store, log, gradeJson } = {}) {
   if (!pluginDb || !targetDb) return { ok: false, added: 0, updated: 0, total: 0, message: '没给路径' }
+
+  const fillCls = makeFillCls(gradeJson)
 
   // 2026-11-27 修：JSON 后端下 targetDb 是 memory.json，被当 sqlite 打开会报
   // "file is not a database"。同步功能是给 sqlite 后端用的，JSON 后端跳过即可。
@@ -122,7 +165,7 @@ export function syncFromPlugin({ pluginDb, targetDb, store, log } = {}) {
     if (!store || typeof store.importItems !== 'function') {
       return { ok: false, added: 0, updated: 0, total: 0, message: '目标库不是 sqlite，store 也没提供 importItems' }
     }
-    return syncIntoJsonStore({ pluginDb, store, log })
+    return syncIntoJsonStore({ pluginDb, store, log, gradeJson })
   }
 
   let src
@@ -192,12 +235,12 @@ export function syncFromPlugin({ pluginDb, targetDb, store, log } = {}) {
       for (const it of srcItems) {
         const old = existing.get(it.id)
         if (old === undefined) {
-          // 新的一条，直接抄
-          put.run(it.id, it.json)
+          // 新的一条，抄进来（顺手补 cls 空位，#498）
+          put.run(it.id, fillCls(it.json))
           added++
         } else if (normalizeForCompare(old) !== normalizeForCompare(it.json)) {
-          // 内容真的变了才写
-          put.run(it.id, it.json)
+          // 内容真的变了才写（顺手补 cls 空位，#498）
+          put.run(it.id, fillCls(it.json))
           updated++
         } else {
           unchanged++
