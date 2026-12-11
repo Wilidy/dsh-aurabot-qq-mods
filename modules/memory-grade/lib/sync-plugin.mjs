@@ -28,6 +28,7 @@ import { readFileSync, appendFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { findPluginDb } from './wrap.mjs'
+import { judgeFreshness } from './freshness.mjs'
 export { findPluginDb }
 
 /**
@@ -336,6 +337,16 @@ export function reconcileDelete({ pluginDb, targetDb, apply = false, archiveDir 
       // session 要保持原口径（已下架/归档才删）；auto/tool 是直接被清的镜像，不需要失效标记。
       if (source === 'session' && !(o.invalidAt || o.archivedAt)) continue
       if (o.pin) continue
+      // 2.1.9：auto/tool 里也有模块自产的长期记忆（规矩/事实/知识/称呼这类），
+      // 当初只是 source 记成了 auto/tool，并不是"插件删了的旧镜像"。用判定器判一下，
+      // 明确长期有效（spanDays=0 且 kind 属 fact/knowledge/pinned）的一律不删，避免误清。
+      // 判成 event 的记录类（含"某天办好了某事"）仍按原口径当孤儿清——它们本就是镜像。
+      if (source === 'auto' || source === 'tool') {
+        try {
+          const j = judgeFreshness(String(o.text || ''), { tags: Array.isArray(o.tags) ? o.tags : [] })
+          if (!j.fresh && j.spanDays === 0 && (j.kind === 'fact' || j.kind === 'knowledge' || j.kind === 'pinned')) continue
+        } catch {}
+      }
       candidates.push({ id, json: String(r.json) })
     }
 
