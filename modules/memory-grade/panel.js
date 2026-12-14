@@ -1,4 +1,4 @@
-// 记忆总库面板：记忆库(查/筛/改) + 收件箱 + 消化记录 + 自动盖章 + 对账 + 双向写回 + 实时大脑。
+// 记忆总库面板：记忆库(查/筛/改) + 收件箱 + 消化记录 + 自动盖章 + 对账 + 备份找回 + 实时大脑。
 // 契约同其他模块：整份源码给面板执行（React/h/ui/call 四个入参），最后 return 一个组件函数。
 // call('/path') 走 /ext/memory-grade/<path>，和 index.mjs 里 api.route 注册的对上。
 
@@ -17,17 +17,21 @@ return function MemoryGradePanel({ toast }) {
   const [editText, setEditText] = React.useState('')
   const [editTags, setEditTags] = React.useState('')
   const [editCls, setEditCls] = React.useState('')
-  // 2026-11-29 加：对标插件总库的对账删除
-  const [recon, setRecon] = React.useState(null)
-  const [reconBusy, setReconBusy] = React.useState('')
-  // 2026-11-30 加：反向写回插件库
-  const [rev, setRev] = React.useState(null)
-  const [revBusy, setRevBusy] = React.useState('')
   // 2026-12-05 加：记忆体检（只读自查）+ 一键重盖
   const [check, setCheck] = React.useState(null)
   const [checkBusy, setCheckBusy] = React.useState(false)
   const [recheck, setRecheck] = React.useState(null)
   const [recheckBusy, setRecheckBusy] = React.useState(false)
+  // 3.0 找回（回收站）
+  const [restoreItems, setRestoreItems] = React.useState([])
+  const [restoreBusy, setRestoreBusy] = React.useState(false)
+  const [selRestore, setSelRestore] = React.useState({})
+  // 3.0 遗忘预览
+  const [forgetItems, setForgetItems] = React.useState([])
+  const [forgetBusy, setForgetBusy] = React.useState(false)
+  // 预览阈值：只影响「遗忘预览」怎么估算，不动真实记忆（真遗忘插件自己管）
+  const [fSleep, setFSleep] = React.useState('0.12')
+  const [fArchive, setFArchive] = React.useState('0.04')
 
   const load = () => {
     call('/inbox/stats').then(setStats).catch(() => setStats(null))
@@ -163,37 +167,56 @@ return function MemoryGradePanel({ toast }) {
     setBusy('')
   }
 
-  // 2026-11-29 加：对账删除，dry 只预览、apply 才真删
-  const runRecon = async (apply) => {
-    if (apply && !window.confirm('真删？只会清「插件已没有 + 聊天来源 + 已下架」的条目，删前会写归档。确定继续？')) return
-    setReconBusy(apply ? 'apply' : 'dry')
-    try {
-      const r = await call('/reconcile/run' + (apply ? '?apply=1' : '?dry=1'))
-      setRecon(r)
-      if (!r.ok) toast(r.message || '对账出错', 'err')
-      else if (apply) toast(r.removed ? ('清了 ' + r.removed + ' 条，已归档' + (r.archive ? '：' + r.archive.split(/[\\/]/).pop() : '')) : '没有可清的', 'ok')
-      else toast('能清 ' + r.matches + ' 条', 'ok')
-    } catch (e) {
-      toast(e.message, 'err')
-    }
-    setReconBusy('')
-  }
-
-  // 2026-11-30 加：反向写回插件库，dry 数条数、apply 才写
-  const runRev = async (apply) => {
-    if (apply && !window.confirm('写回插件库？会把模块自己整理、消化出来的记忆写回去，写前自动备份。确定继续？')) return
-    setRevBusy(apply ? 'apply' : 'dry')
-    try {
-      const r = await call('/reverse/sync' + (apply ? '?apply=1' : '?dry=1'))
-      setRev(r)
-      if (!r.ok) toast(r.message || '反向同步出错', 'err')
-      else if (apply) toast('回灌 ' + r.add + ' 条、更新 ' + r.update + ' 条', 'ok')
-      else toast('能回灌 ' + r.add + ' 条、更新 ' + r.update + ' 条（只预览）', 'ok')
-    } catch (e) { toast(e.message, 'err') }
-    setRevBusy('')
-  }
-
   // 2026-12-05 加：记忆体检，只读，不改库
+  // 3.0 遗忘预览
+  const loadForget = async () => {
+    setForgetBusy(true)
+    try {
+      const qs = '?sleep=' + encodeURIComponent(fSleep) + '&archive=' + encodeURIComponent(fArchive)
+      const r = await call('/forget/preview' + qs)
+      if (r.ok) setForgetItems(r.items || [])
+      else toast(r.message || '预览出错', 'err')
+    } catch (e) { toast(e.message, 'err') }
+    setForgetBusy(false)
+  }
+  const keepForget = async (id) => {
+    if (!window.confirm('保住这条？会把重要度设为 1，插件就不容易忘掉它。')) return
+    setForgetBusy(true)
+    try {
+      const r = await call('/forget/keep', { method: 'POST', body: { id } })
+      if (r.ok) { toast('保住了', 'ok'); loadForget() }
+      else toast(r.message || '保住出错', 'err')
+    } catch (e) { toast(e.message, 'err') }
+    setForgetBusy(false)
+  }
+
+  // 3.0 找回：列出备份库里有、插件库已没有的
+  const loadRestore = async () => {
+    setRestoreBusy(true)
+    try {
+      const r = await call('/restore/list')
+      if (r.ok) setRestoreItems(r.items || [])
+      else toast(r.message || '读回收站出错', 'err')
+    } catch (e) { toast(e.message, 'err') }
+    setRestoreBusy(false)
+  }
+  // 3.0 找回：勾选后写回插件库
+  const runRestore = async () => {
+    const ids = Object.keys(selRestore).filter((k) => selRestore[k])
+    if (!ids.length) { toast('先勾几条要找回的', 'err'); return }
+    if (!window.confirm('把选中的 ' + ids.length + ' 条写回插件库？写回后就能被召回到了。')) return
+    setRestoreBusy(true)
+    try {
+      const r = await call('/restore/do', { method: 'POST', body: { ids } })
+      if (r.ok) {
+        toast('找回 ' + r.restored + ' 条' + (r.failed ? '，失败 ' + r.failed + ' 条' : ''), 'ok')
+        setSelRestore({})
+        loadRestore()
+      } else toast(r.message || '找回出错', 'err')
+    } catch (e) { toast(e.message, 'err') }
+    setRestoreBusy(false)
+  }
+
   const runCheck = async () => {
     setCheckBusy(true)
     try {
@@ -231,7 +254,7 @@ return function MemoryGradePanel({ toast }) {
     // ---- 记忆库（查看 / 筛选 / 编辑）----
     h(ui.Card, {
       title: '记忆库',
-      desc: '分页看全库，能按密级筛、按关键词搜。点一条展开全文，改完保存就写回库。置顶的那几条不给改，要改先解除置顶。',
+      desc: '查的是插件库（正主，聊天召回读的就是它）。分页看全库，能按密级筛、按关键词搜。点一条展开全文，改完保存就写回插件库。置顶的那几条不给改，要改先解除置顶。进去不会自动载入，点「查」读一次。',
     },
       h('div', { className: 'ab-flex', style: { gap: 8, marginBottom: 10, flexWrap: 'wrap' } },
         h('input', {
@@ -435,59 +458,71 @@ return function MemoryGradePanel({ toast }) {
                 : '出错：' + (check.message || '未知'))
           : null)),
 
-    // ---- 对标插件总库的对账删除（2026-11-29 加）----
+    // ---- 3.0 遗忘预览 ----
     h(FoldCard, {
-      id: 'reconcile',
-      title: '对账清理',
-      desc: '清掉插件库里已经没有、又已下架的聊天记忆。置顶数据不碰。',
+      id: 'forget',
+      title: '遗忘预览',
+      desc: '看看插件库里哪些快被忘了，要不要保住。注意：这是估算，仅供参考。',
     },
       h('div', { className: 'ab-small', style: { lineHeight: 1.8 } },
-        h('div', { className: 'ab-muted', style: { marginBottom: 8 } },
-          '规则：只清「插件已没有 + 聊天来源(session) + 带下架标记(invalidAt/archivedAt)」的，置顶数据一律不碰。删前整条写进 dropped-*.jsonl 归档，能恢复。不挂定时，只有手动点才删。'),
+        h('div', { className: 'ab-muted', style: { marginBottom: 8, color: '#c62828' } },
+          '估算，仅供参考：插件自己的遗忘规则会随版本变，这里按强度粗算，不一定和插件真一致。置顶和机密的默认不列。'),
+        h('div', { className: 'ab-flex', style: { gap: 12, flexWrap: 'wrap', marginBottom: 8, alignItems: 'center' } },
+          h('span', { className: 'ab-muted', style: { fontSize: 12 } }, '休眠阈值'),
+          h('input', {
+            type: 'number', step: '0.01', min: '0.01', max: '0.99', value: fSleep,
+            onChange: (e) => setFSleep(e.target.value),
+            style: { width: 72 }, title: '强度掉到这个值以下就算「快休眠」',
+          }),
+          h('span', { className: 'ab-muted', style: { fontSize: 12 } }, '归档阈值'),
+          h('input', {
+            type: 'number', step: '0.01', min: '0.01', max: '0.99', value: fArchive,
+            onChange: (e) => setFArchive(e.target.value),
+            style: { width: 72 }, title: '强度掉到这个值以下就算「快归档」',
+          }),
+          h('span', { className: 'ab-muted', style: { fontSize: 11 } }, '只影响这里的估算，不动真实记忆；数字越小，忘得越慢')),
         h('div', { className: 'ab-flex', style: { gap: 8, flexWrap: 'wrap' } },
-          h(ui.Btn, { small: true, onClick: () => runRecon(false), disabled: reconBusy !== '' },
-            reconBusy === 'dry' ? '查着呢…' : '检查能清哪些（只预览）'),
-          h(ui.Btn, { small: true, onClick: () => runRecon(true), disabled: reconBusy !== '' },
-            reconBusy === 'apply' ? '清理中…' : '执行清理')),
-        recon
-          ? h('div', { className: 'ab-muted', style: { marginTop: 8 } },
-              recon.ok
-                ? h('div', null,
-                    h('div', null, recon.dry
-                      ? '能清 ' + recon.matches + ' 条（只是预览，没动库）'
-                      : '清了 ' + recon.removed + ' 条' + (recon.archive ? '，归档 ' + recon.archive.split(/[\\/]/).pop() : '')),
-                    recon.dry && Array.isArray(recon.items) && recon.items.length
-                      ? h('div', { style: { marginTop: 6, maxHeight: 240, overflow: 'auto' } },
-                          recon.items.map((it, i) =>
-                            h('div', { key: it.id || i, style: { marginBottom: 6, padding: '4px 6px', borderLeft: '2px solid #8ab', background: 'rgba(128,160,180,.08)' } },
-                              h('div', { style: { fontSize: 11, opacity: .75 } },
-                                (it.cls || '未分级') + ' · ' + (it.source || '-') + ' · ' + it.id + (it.chatId ? ' · ' + it.chatId : '')),
-                              h('div', null, it.text))))
-                      : null)
-                : '出错：' + (recon.message || '未知'))
-          : null)),
+          h(ui.Btn, { small: true, onClick: loadForget, disabled: forgetBusy },
+            forgetBusy ? '算着呢…' : '看看快忘哪些')),
+        forgetItems.length
+          ? h('div', { style: { marginTop: 8, maxHeight: 260, overflow: 'auto' } },
+              forgetItems.map((it) =>
+                h('div', { key: it.id, style: { marginBottom: 6, padding: '4px 6px', borderLeft: '2px solid #c9a', background: 'rgba(180,140,160,.08)' } },
+                  h('div', { style: { fontSize: 11, opacity: .75 } },
+                    it.state + ' · 强度 ' + it.strength + ' · 闲置 ' + it.daysIdle + ' 天 · ' + (it.cls || '未分级') + ' · ' + it.id),
+                  h('div', null, it.text),
+                  h(ui.Btn, { small: true, onClick: () => keepForget(it.id), disabled: forgetBusy },
+                    '保住（重要度设 1）'))))
+          : h('div', { className: 'ab-muted', style: { marginTop: 8 } },
+              forgetBusy ? '算着呢…' : '没点开看，或者暂时没有快遗忘的'))),
 
-    // ---- 反向写回插件库（2026-11-30 加）----
+    // ---- 3.0 找回 / 回收站 ----
     h(FoldCard, {
-      id: 'bidir',
-      title: '反向写回插件库',
-      desc: '把模块自己消化整理的成果写回插件库，让聊天召回得到。盖章的密级写库时就补进插件库了，不靠这个。',
+      id: 'restore',
+      title: '找回（回收站）',
+      desc: '备份库里留着、但插件库已经没有的记忆。误删或误遗忘的，勾几条走插件的写入接口写回插件库。备份每 30 分钟镜像一次、只增不删。',
     },
       h('div', { className: 'ab-small', style: { lineHeight: 1.8 } },
         h('div', { className: 'ab-muted', style: { marginBottom: 8 } },
-          '自动开关和频率在「设置」里改（双向写回那组）：关/手动/自动 三档，默认关。这里是手动验证用的，点一下才算数。'),
-        h('div', { className: 'ab-muted', style: { marginBottom: 6 } }, '模块总库 → 插件库（只回灌字段和独有记忆，不碰召回统计）'),
+          '备份每 30 分钟镜像一次、只增不删，所以插件删掉的会留在这里。找回走插件的写入接口，写回后就能被召回。'),
         h('div', { className: 'ab-flex', style: { gap: 8, flexWrap: 'wrap' } },
-          h(ui.Btn, { small: true, onClick: () => runRev(false), disabled: revBusy !== '' },
-            revBusy === 'dry' ? '查着呢…' : '检查能回灌（只预览）'),
-          h(ui.Btn, { small: true, onClick: () => runRev(true), disabled: revBusy !== '' },
-            revBusy === 'apply' ? '写回中…' : '写回插件库')),
-        rev
-          ? h('div', { className: 'ab-muted', style: { marginTop: 8 } },
-              rev.ok
-                ? (rev.dry ? '能回灌 ' + rev.add + ' 条、更新 ' + rev.update + ' 条（只预览）' : '回灌 ' + rev.add + ' 条、更新 ' + rev.update + ' 条')
-                : '出错：' + (rev.message || '未知'))
-          : null)),
+          h(ui.Btn, { small: true, onClick: loadRestore, disabled: restoreBusy },
+            restoreBusy ? '查着呢…' : '看看能找回哪些'),
+          h(ui.Btn, { small: true, onClick: runRestore, disabled: restoreBusy || !Object.keys(selRestore).some((k) => selRestore[k]) },
+            '写回选中的')),
+        restoreItems.length
+          ? h('div', { style: { marginTop: 8, maxHeight: 260, overflow: 'auto' } },
+              restoreItems.map((it) =>
+                h('div', { key: it.id, style: { marginBottom: 6, padding: '4px 6px', borderLeft: '2px solid #8ab', background: 'rgba(128,160,180,.08)' } },
+                  h('label', { style: { cursor: 'pointer' } },
+                    h('input', {
+                      type: 'checkbox', checked: !!selRestore[it.id],
+                      onChange: (ev) => setSelRestore((s) => ({ ...s, [it.id]: ev.target.checked })),
+                    }),
+                    ' ' + (it.cls || '未分级') + ' · ' + (it.source || '-') + ' · ' + it.id),
+                  h('div', { style: { paddingLeft: 20 } }, it.text))))
+          : h('div', { className: 'ab-muted', style: { marginTop: 8 } },
+              restoreBusy ? '读着呢…' : '没有可找回的（备份库里没有插件库缺失的条目）'))),
 
     // ---- 判定规则速查 ----
     h(FoldCard, {
@@ -526,7 +561,7 @@ return function MemoryGradePanel({ toast }) {
       title: '实时大脑',
       desc:
         '把「刚才各会话发生了什么」实时记下来，再按需带进上下文。' +
-        '分两半：记录在设置里是「实时大脑 · 记录」，注入是「实时大脑 · 注入」。',
+        '分两半：记在「③ 实时大脑 · 记录开」，带出去是「③ 实时大脑 · 注入开」。',
     },
       h('div', { className: 'ab-small ab-muted', style: { lineHeight: 1.9 } },
         h('div', null, h('strong', null, '怎么运转')),
@@ -556,16 +591,16 @@ return function MemoryGradePanel({ toast }) {
     },
       h('div', { className: 'ab-small ab-muted', style: { lineHeight: 1.8 } },
         '记忆写进来的时候，自动判密级（能不能往外说）、贴标签（是哪一类）、算时效（多久之后算「当时」）。',
-        h('br'), '置顶注入、当前时间、短句检索、实时大脑、去重加固、过目不忘、双向写回——原来分散在插件补丁里，现在都收拢到模块这边，插件升级冲不掉。',
+        h('br'), '置顶注入、当前时间、短句检索、实时大脑、去重加固、过目不忘——原来分散在插件补丁里，现在都收拢到模块这边，插件升级冲不掉。',
         h('br'), h('br'),
         '· 密级三档：secret（只能和主人私聊说）/ internal（内部）/ public（能公开）；',
         h('br'), '· 过了保质期不删，只标「当时：」，该想起来还是想得起来；',
         h('br'), '· 置顶的那几条一律机密、永久有效、重要度固定 1，不参与时效判定。'),
         h('div', { style: { marginTop: 8 } }, h('strong', null, '谁负责删')),
         h('div', { className: 'ab-muted', style: { paddingLeft: 12 } },
-          '这个模块只管整理，不管删除。该休眠的转休眠、该归档的转归档，一条都不删。',
+          '这个模块只管整理，不管删除。它不会把记忆消掉，也不会往插件库里删条目。',
           h('br'), '真正的删除由 aurabot 插件自己完成——它在每天整理时按自己的遗忘曲线清掉该清的。',
-          h('br'), '所以想彻底留住什么，就把它置顶，或者让它带上「知识」标签（配合「过目不忘」开关）。')),
+          h('br'), '模块这边另有一份备份库，只增不删：插件那边删掉的，备份库里还留着，能从这里勾回来。')),
 
   )
 }

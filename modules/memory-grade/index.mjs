@@ -27,8 +27,10 @@ try {
 import { openInbox } from './lib/inbox.mjs'
 import { normalizeTags } from './lib/tags.mjs'
 import { judgeFreshness } from './lib/freshness.mjs'
-import { syncFromPlugin, reconcileDelete } from './lib/sync-plugin.mjs'
 import { wrapMemoryAdd, findPluginDb, patchClsWithRetry } from './lib/wrap.mjs'
+import { syncFromPlugin } from './lib/sync-plugin.mjs'
+import { listRestorable, toAddPayload } from './lib/restore.mjs'
+import { previewForget, keepPatch } from './lib/forget-preview.mjs'
 import { cleanAllProfiles } from './lib/profile.mjs'
 import { makeGrader, FAMILY_TAG, KNOWLEDGE_TAG, GROUP_TAG } from './lib/grade.mjs'
 import { gua, markGua, UPPER, LOWER } from './lib/gua.mjs'
@@ -36,7 +38,6 @@ import { openStore } from './lib/store.mjs'
 import { openStoreSqlite, sqliteAvailable } from './lib/store-sqlite.mjs'
 import { strengthOf, stateOf, decay, purgeArchived } from './lib/forget.mjs'
 import { openFlow, renderRecent } from './lib/flow.mjs'
-import { syncReverse } from './lib/sync-reverse.mjs'
 /**
  * 把插件记忆库里「不是聊天得来的」那些抄进收件箱。
  *
@@ -156,6 +157,51 @@ function mirrorFromPluginMemory({ inbox, dataDir, force = false, log } = {}) {
 }
 
 /**
+ * 3.0 数据源：统一从插件库读记忆（A 路线，插件库是唯一正主）。
+ * 只读打开 memory.sqlite，带短 TTL 缓存——召回/注入每次都来，不能每次都开库。
+ * 写仍走 api.lazy('memory')，这个函数只负责读。
+ */
+let _pluginReadCache = { at: 0, rows: null }
+// 3.0 bugfix：setup 把 dataDir / log 注入到这里，供顶层 readPluginMemories 用
+// （原来顶层函数直接摸 setup 的局部变量 dataDir，报 dataDir is not defined）
+let _pluginDbDir = ''
+let _pluginLog = null
+function readPluginMemories({ maxAgeMs = 2000, force = false } = {}) {
+  const now = Date.now()
+  if (!force && _pluginReadCache.rows && now - _pluginReadCache.at < maxAgeMs) {
+    return _pluginReadCache.rows
+  }
+  let DatabaseSync
+  try { ({ DatabaseSync } = sqliteModule) } catch { return _pluginReadCache.rows || [] }
+  if (!DatabaseSync) return _pluginReadCache.rows || []
+  const dbFile = findPluginDb(_pluginDbDir)
+  if (!dbFile) return _pluginReadCache.rows || []
+  let db = null
+  const rows = []
+  try {
+    db = new DatabaseSync(dbFile, { readOnly: true })
+    for (const row of db.prepare('SELECT id, json FROM items').all()) {
+      try {
+        const d = JSON.parse(String(row.json))
+        if (!d) continue
+        rows.push({ ...d, id: String(row.id) })
+      } catch { /* 坏行跳过 */ }
+    }
+    _pluginReadCache = { at: now, rows }
+  } catch (e) {
+    _pluginLog?.debug?.('[memory-grade] 读插件库失败：' + (e && e.message))
+    return _pluginReadCache.rows || []
+  } finally {
+    try { db?.close() } catch {}
+  }
+  return rows
+}
+/** 让缓存失效：写库后调一下，避免读到旧的（盖章/消化/面板改完都可调） */
+function invalidatePluginReadCache() {
+  _pluginReadCache = { at: 0, rows: null }
+}
+
+/**
  * 消化收件箱（独立函数，定时器和手调都能用）。
  * 读 pending → 交给模型提炼 → 写进插件记忆总库 → 清空收件箱。
  */
@@ -258,6 +304,8 @@ async function absorbInbox({ inbox, api, log, memory, max = 300 } = {}) {
     }
   }
 
+  // 3.0：消化写入插件库后，让读缓存失效，下一次召回能立刻看到新记忆
+  if (added) invalidatePluginReadCache()
   // 记一份各来源条数（体检表）
   try {
     const cfg = api.config?.()
@@ -327,11 +375,7 @@ const SETTINGS_DEFS = [
       hint: '填了机密词，但在某些固定说法里其实安全（比如「保密协议」），填这里。一般不用填。',
       placeholder: '',
     },
-    {
-      key: 'warnOnStart',
-      label: '① 基础 · 没填名字时提醒',
-      type: 'switch',
-    },
+    
     {
       key: 'ownerKey',
       label: '① 基础 · 这份记忆属于谁',
@@ -390,8 +434,7 @@ const SETTINGS_DEFS = [
       label: '② 盖章 · 定时清档案',
       type: 'switch',
       hint: '开着的话，每天 4:30 扫一遍人物小档案，把混进去的「他要求我做什么」「他叮嘱过我什么」这类规矩句剔掉。默认开。',
-    },
-    {
+    },{
       key: 'enableFlow',
       label: '③ 实时大脑 · 记录开',
       type: 'switch',
@@ -450,42 +493,6 @@ const SETTINGS_DEFS = [
       placeholder: '30',
     },
     {
-      key: 'enableDecay',
-      label: '⑤ 遗忘 · 让记忆自己淡',
-      type: 'switch',
-      hint: '管「随时间渐降」：久了没被想起的记忆，重要度按遗忘曲线慢慢往下掉，先休眠、再归档成一行摘要。置顶和机密的不动。默认开。和下面「碎片压权重」不冲突——那个是一次性把水话压到低起点，这个是所有记忆随时间的整体下滑。',
-    },
-    {
-      key: 'decaySleep',
-      label: '⑤ 遗忘 · 休眠阈值',
-      type: 'number',
-      hint: '强度掉到这个值以下就先休眠（不参与默认检索，但还在库里）。默认 0.12，越小越晚休眠。',
-      placeholder: '0.12',
-    },
-    {
-      key: 'decayArchive',
-      label: '⑤ 遗忘 · 归档阈值',
-      type: 'number',
-      hint: '强度掉到这个值以下就归档，正文压成一行摘要。默认 0.04。',
-      placeholder: '0.04',
-    },
-    {
-      key: 'decayByDays',
-      label: '⑤ 遗忘 · 按天数淡忘（打开就是按天数）',
-      type: 'switch',
-      hint:
-        '关着（默认）：按强度算，常被想起的留得久，重要的不容易淡。' +
-        '打开：不看重要性，只看多久没被想起，天数是下面那一项。' +
-        '想用「固定 90 天淡忘」这种简单规则就打开它。',
-    },
-    {
-      key: 'decayDays',
-      label: '⑤ 遗忘 · 天数（上一个开关打开时才生效）',
-      type: 'number',
-      hint: '填 90，就是 90 天休眠、180 天归档。上一个开关关着时这一项不起作用。',
-      placeholder: '90',
-    },
-    {
       key: 'trivialDecay',
       label: '⑤ 遗忘 · 碎片压权重（不删，只让它淡）',
       type: 'switch',
@@ -511,31 +518,21 @@ const SETTINGS_DEFS = [
       hint:
         '打开（默认）：知识类的重要度一直保持在 0.6 以上，遗忘曲线碰不到它们，学来的东西不会自己淡掉。' +
         '关掉：不强制抬，知识类也会跟着时间往下掉。',
-    },
-    {
-      key: 'autoDecayHours',
-      label: '⑤ 遗忘 · 间隔几小时整理一次',
-      type: 'number',
-      hint:
-        '定时跑一遍记忆整理：该休眠的转休眠，该归档的转归档，该淡的淡。' +
-        '默认 24 小时。填 0 就不自动跑，只能手动点。' +
-        '这是整理，不是删除——归档的还留着，真要清掉是另一回事。',
-      placeholder: '24',
-    },
-    {
+    },{
         key: 'inboxKeepDays',
       label: '⑥ 存储 · 收件箱归档保留天数',
       type: 'number',
       hint: '默认 30 天。每次消化会生成一个 done-*.jsonl 归档，超过这个天数的自动删掉。填 0 就永不删。',
       placeholder: '30',
     },
+    
     {
-      key: 'bakKeepDays',
-      label: '⑥ 存储 · 备份文件保留天数',
-      type: 'number',
-      hint: '默认 7 天。改文件时留下的 .bak 备份，超过这个天数的自动删掉。填 0 就永不删。',
-      placeholder: '7',
+      key: 'backupMirror',
+      label: '⑥ 存储 · 备份镜像（插件库→模块库）',
+      type: 'switch',
+      hint: '3.0：每 30 分钟把插件库新记忆镜像进模块库做备份，只增不删。插件删的留备份里可找回。默认开。',
     },
+    
     {
       key: 'storage',
         label: '⑥ 存储 · 用什么存',
@@ -548,35 +545,14 @@ const SETTINGS_DEFS = [
           'JSON：每次改完整个库重写一遍，条数少的时候最简单。' +
           'SQLite：只写改动的那一条，库里上万条时快几百倍。' +
           '换引擎不会丢数据——切到 sqlite 时会自动把现有 memory.json 搬过去；切回 JSON 则继续读原来的 memory.json。',
-      },
-    {
-      key: 'reverseMode',
-      label: '⑥ 双向 · 反向写回插件库',
-      type: 'select',
-      default: 'off',
-      options: [
-        { value: 'off', label: '关（默认）' },
-        { value: 'manual', label: '只在面板手动点' },
-        { value: 'auto', label: '自动定时' },
-      ],
-      hint: '把模块总库里自己消化、整理出来的记忆（知识沉淀等）写回插件库，这样聊天召回才看得到。盖章的密级是写库时就直接补进插件库的，不用开这个。默认关。',
-    },
-    {
-      key: 'reverseMinutes',
-      label: '⑥ 双向 · 反向写回频率（分钟）',
-      type: 'number',
-      default: 60,
-      hint: '自动反向写回时多久跑一次，最小 5 分钟，默认 60。',
-      placeholder: '60',
-    },
-  ]
+      },]
 
-export default {
+const DEF = {
   id: 'memory-grade',
   name: '记忆总库',
-  version: '2.1.9',
+  version: '3.0.0',
   api: 1,
-  description: '存记忆、判密级、贴标签、算时效，还能顺手标八卦。写库前自动盖章；遗忘只标时效、休眠归档不真删，真要删得手动对账——插件库里删了的，对账时这边跟着删（删前整条归档），绝不自动删。带实时大脑记各会话近况、按密级注入；过目不忘让知识类永不淡；模块自己消化整理的成果能双向写回插件库，让聊天召回得到。东西全在自己机器上，不联网、不外传。',
+  description: '存记忆、判密级、贴标签、算时效，还能顺手标八卦。写库前自动盖章；过目不忘让知识类永不淡；碎片自动压权重，短句自己沉下去。带实时大脑记各会话近况、按密级注入。另存一份只增不删的备份库当回收站——插件库删掉、误遗忘的，都能从面板勾回来写回插件库。东西全在自己机器上，不联网、不外传。',
   panel: 'panel.js',
   settings: SETTINGS_DEFS,
 
@@ -587,15 +563,8 @@ export default {
     familyQQ: '',
     extraSecretWords: '',
     extraPublicWords: '',
-    warnOnStart: true,
     enableGua: false,
     ownerKey: '',
-    enableDecay: true,
-    decaySleep: 0.12,
-    decayArchive: 0.04,
-    decayByDays: false,
-    decayDays: 90,
-    autoDecayHours: 24,
     autoCollect: false,
     collectChats: '',
     collectEveryMin: 30,
@@ -614,34 +583,33 @@ export default {
     clsSelfCheck: true, // 定时自检密级（兜底补 event 等绕过写库盖章的空章）
     clsCheckEveryMin: 10, // 自检间隔，默认 10 分钟（原固定 1 小时太长，空章攒到 daily 还没补）
     inboxKeepDays: 30, // 收件箱归档保留天数，超了自动删
-    bakKeepDays: 7, // .bak 备份保留天数，超了自动删
     autoStamp: true,
     cleanProfiles: true,
     // 2026-11-30 双向：默认全关，框架会把缺的键补进 config
-    reverseMode: 'off',
-    reverseMinutes: 60,
   },
 
   setup(api) {
     // 每次判断都现读设置：改了立即生效，不用重载
     const grader = () => makeGrader(api.settings())
+    // 3.0：备份定时器镜像条目时只补 cls 空位，判级复用 grader
+    const gradeForSync = (d) => {
+      const g = grader()
+      return (g && typeof g.classify === 'function')
+        ? g.classify({ text: d.text, tags: d.tags, chatId: d.chatId, pin: d.pin })
+        : ''
+    }
 
-// 2026-12-10 issue #498：同步镜像条目时只补 cls 空位，判级复用现成 grader，不另立规则
-const gradeForSync = (d) => {
-  const g = grader()
-  return (g && typeof g.classify === "function")
-    ? g.classify({ text: d.text, tags: d.tags, chatId: d.chatId, pin: d.pin })
-    : ""
-}
-
-    // 遗忘阈值：面板里能改，改了立即生效
-    const thresholds = () => {
-      const st = api.settings()
-      const sleep = Number(st.decaySleep)
-      const archive = Number(st.decayArchive)
+    // 遗忘预览用的默认阈值（只影响预览估算，不是真遗忘；真遗忘插件自己做）
+    // 面板上可以临时调（?sleep=&archive=），不落盘、不入设置项——免得被当成真开关。
+    const PREVIEW_THRESHOLDS = { sleep: 0.12, archive: 0.04 }
+    const previewThresholds = (q = {}) => {
+      const pick = (v, dflt) => {
+        const n = Number(v)
+        return Number.isFinite(n) && n > 0 && n < 1 ? n : dflt
+      }
       return {
-        sleep: Number.isFinite(sleep) && sleep > 0 ? sleep : 0.12,
-        archive: Number.isFinite(archive) && archive > 0 ? archive : 0.04,
+        sleep: pick(q.sleep, PREVIEW_THRESHOLDS.sleep),
+        archive: pick(q.archive, PREVIEW_THRESHOLDS.archive),
       }
     }
 
@@ -656,6 +624,9 @@ const gradeForSync = (d) => {
         ? api.dataDir('owners', own.replace(/[\\/:*?"<>|]/g, '_'))
         : api.dataDir()
       dataDir = dir
+  // 3.0 bugfix：同步给顶层 readPluginMemories（它自己拿不到 setup 局部变量）
+  _pluginDbDir = dataDir
+  _pluginLog = api.log
       // 按设置选存储引擎。sqlite 打不开（没 node:sqlite / 库坏了）就自动退回 JSON。
       const wantSqlite = String(api.settings()?.storage || 'json') === 'sqlite'
       let engine = 'json'
@@ -713,7 +684,8 @@ const gradeForSync = (d) => {
     }
 
     // 启动自检：没填家人名单时喊一声，别悄悄跑
-    if (api.settings().warnOnStart !== false) {
+    // 2026-12-14：开关已从面板移除，提醒改为常开（老配置若残留 warnOnStart:false 也不再听它的）
+    {
       try {
         const g = grader()
         if (!g.ready()) {
@@ -729,51 +701,32 @@ const gradeForSync = (d) => {
 
 ﻿    // ---------- 自动整理 ----------
 
-    let decayTimer = null
-    let collectTimer = null
+      let collectTimer = null
     let mirrorTimer = null
-  let syncTimer = null
+  let backupTimer = null   // 3.0：插件库→模块库备份镜像（只增不删，插件删的留备份里当回收站）
     let absorbTimer = null
     let expireTimer = null
     let profileTimer = null
     let flowPruneTimer = null
     let clsCheckTimer = null
-    let reverseTimer = null     // 2026-11-30 模块库反向写回插件库
-    const lastCollectAt = new Map()
+      const lastCollectAt = new Map()
     const recentLines = new Map()
     const KEEP_PER_CHAT = 200
 
     function stopTimers() {
-      if (decayTimer) { clearInterval(decayTimer); decayTimer = null }
       if (collectTimer) { clearInterval(collectTimer); collectTimer = null }
       if (mirrorTimer) { clearInterval(mirrorTimer); mirrorTimer = null }
-      if (syncTimer) { clearInterval(syncTimer); syncTimer = null }
+      if (backupTimer) { clearInterval(backupTimer); backupTimer = null }
       if (absorbTimer) { clearInterval(absorbTimer); absorbTimer = null }
       if (expireTimer) { clearInterval(expireTimer); expireTimer = null }
       if (profileTimer) { clearInterval(profileTimer); profileTimer = null }
       if (flowPruneTimer) { clearInterval(flowPruneTimer); flowPruneTimer = null }
       if (clsCheckTimer) { clearInterval(clsCheckTimer); clsCheckTimer = null }
-      if (reverseTimer) { clearInterval(reverseTimer); reverseTimer = null }
     }
 
     function startTimers() {
       stopTimers()
       const st = api.settings()
-
-      const hours = Number(st.autoDecayHours)
-      if (Number.isFinite(hours) && hours > 0) {
-        decayTimer = setInterval(() => {
-          try {
-            const r = decayNow({ apply: true })
-            if (r.changed?.length) {
-              api.log?.info?.('[memory-grade] 自动整理：' + r.changed.length + ' 条降级')
-            }
-          } catch (error) {
-            api.log?.warn?.('[memory-grade] 自动整理失败：' + error.message)
-          }
-        }, hours * 3600000)
-        decayTimer.unref?.()
-      }
 
       if (st.autoCollect === true) {
         const mins = Number(st.collectEveryMin)
@@ -810,46 +763,25 @@ const gradeForSync = (d) => {
       }
 
 
-      // 同步插件记忆：启动 20 秒后跑一次，之后每 30 分钟增量同步。
-      // 只读打开插件的库，抄进咱们的总库；插件那边一个字不改。
-      if (store && String(api.settings()?.syncPlugin || "on") !== "off") {
-        const doSync = () => {
+      // 3.0 备份定时器：插件库→模块库，只增不删。插件库删掉的条目还留在模块库，
+      // 当成回收站——误删/误遗忘时能从这里找回。默认开，设置 backupMirror=off 可关。
+      if (store && String(st.backupMirror || 'on') !== 'off') {
+        const doBackup = () => {
           try {
             const pluginDb = findPluginDb(dataDir)
             if (!pluginDb) return
-const r = syncFromPlugin({ pluginDb, targetDb: store.file, store, log: api.log, gradeJson: gradeForSync })
-            if (!r.ok) api.log?.warn?.("[memory-grade] 同步插件记忆失败：" + r.message)
-            // issue #357：sync 直接写 sqlite 文件、绕过了内存 index，
-            // 写完必须重建，否则多出来的条目模块看不见（召回/搜索都找不到）。
+            const r = syncFromPlugin({ pluginDb, targetDb: store.file, store, log: api.log, gradeJson: gradeForSync })
+            if (!r.ok) api.log?.warn?.('[memory-grade] 备份镜像失败：' + r.message)
             else if (r.added || r.updated) {
-              try { store.reload?.() } catch (e) { api.log?.warn?.('[memory-grade] 同步后重建 index 失败：' + e.message) }
+              try { store.reload?.() } catch (e) { api.log?.warn?.('[memory-grade] 备份后重建 index 失败：' + e.message) }
             }
           } catch (error) {
-            api.log?.warn?.("[memory-grade] 同步插件记忆出错：" + error.message)
+            api.log?.warn?.('[memory-grade] 备份镜像出错：' + error.message)
           }
         }
-        syncTimer = setInterval(doSync, 30 * 60000)
-        syncTimer.unref?.()
-        // 启动 20 秒后先跑一次（等模块都加载完，别抢）
-        setTimeout(() => { try { doSync() } catch { /* 下次再来 */ } }, 20000)?.unref?.()
-      }
-
-      // 2026-11-30 模块库反向写回插件库：默认关，auto 才定时跑。
-      if (store) {
-        const revMode = String(st.reverseMode || 'off')
-        if (revMode === 'auto') {
-          const mins = Math.max(5, Number(st.reverseMinutes) || 60)
-          const pluginDb = findPluginDb(dataDir)
-          const doReverse = () => {
-            if (!pluginDb) return
-            try {
-              const r = syncReverse({ pluginDb, targetDb: store.file, apply: true, ledgerFile: api.dataDir('reverse-ledger.json'), log: api.log })
-              if (!r.ok) api.log?.warn?.('[memory-grade] 反向同步失败：' + r.message)
-            } catch (e) { api.log?.warn?.('[memory-grade] 反向同步异常：' + e.message) }
-          }
-          reverseTimer = setInterval(doReverse, mins * 60000)
-          reverseTimer.unref?.()
-        }
+        backupTimer = setInterval(doBackup, 30 * 60000)
+        backupTimer.unref?.()
+        setTimeout(() => { try { doBackup() } catch {} }, 20000)?.unref?.()
       }
 
       // 消化收件箱：每天两次（4:10 和 16:10），错开内置整理那两趟，别撞车。
@@ -899,10 +831,6 @@ const r = syncFromPlugin({ pluginDb, targetDb: store.file, store, log: api.log, 
             if (nInbox) {
               api.log?.info?.('[memory-grade] 清了 ' + nInbox + ' 个过期收件箱归档')
             }
-            const nBak = cleanBakFiles(stNow.bakKeepDays)
-            if (nBak) {
-              api.log?.info?.('[memory-grade] 清了 ' + nBak + ' 个过期备份文件')
-            }
           } catch (error) {
             api.log?.warn?.('[memory-grade] 清流水失败：' + error.message)
           }
@@ -944,9 +872,9 @@ const r = syncFromPlugin({ pluginDb, targetDb: store.file, store, log: api.log, 
         () => {
           try {
             const dbFile = findPluginDb(dataDir)
-            if (!dbFile || !store) return
+            if (!dbFile) return
             const g = makeGrader(api.settings() || {})
-            const rows = store.all() || []
+            const rows = readPluginMemories({ force: true })
             const fixes = []
             for (const m of rows) {
               if (!m || m.invalidAt || !m.text) continue
@@ -968,14 +896,7 @@ const r = syncFromPlugin({ pluginDb, targetDb: store.file, store, log: api.log, 
             for (const f of fixes) {
               patchClsWithRetry(dbFile, f.id, f.to, api.log)
                 .then((done) => {
-                  if (!done) return
-                  // 2026-11-26 修：补完把内存那份也改掉，不然下一轮又扫出来、永远修不完
-                  try {
-                    const it = store.get(f.id)
-                    if (it && it.cls !== f.to) it.cls = f.to
-                  } catch {
-                    /* 内存更新失败不影响库 */
-                  }
+                  if (done) invalidatePluginReadCache()
                 })
                 .catch(() => {})
             }
@@ -1044,36 +965,7 @@ const r = syncFromPlugin({ pluginDb, targetDb: store.file, store, log: api.log, 
     return n
   }
 
-  function cleanBakFiles(keepDays) {
-    const dirs = [import.meta.dirname, join(import.meta.dirname, 'lib')]
-    const days = Number(keepDays)
-    if (!Number.isFinite(days) || days <= 0) return 0
-    const cut = Date.now() - days * 86400_000
-    let n = 0
-    for (const dir of dirs) {
-      let names = []
-      try {
-        names = readdirSync(dir)
-      } catch {
-        continue
-      }
-      for (const name of names) {
-        if (!name.includes('.bak')) continue
-        const f = join(dir, name)
-        try {
-          if (statSync(f).mtimeMs < cut) {
-            unlinkSync(f)
-            n++
-          }
-        } catch {
-          /* 删不掉就下次再说 */
-        }
-      }
-    }
-    return n
-  }
-
-    async function cleanProfilesNow(dry = false) {
+async function cleanProfilesNow(dry = false) {
       const memory = api.lazy?.('memory')
       const profiles = typeof memory?.profiles === 'function' ? memory.profiles() : null
       if (!profiles || typeof profiles !== 'object') return { ok: false, message: '读不到人物档案' }
@@ -1124,17 +1016,6 @@ const r = syncFromPlugin({ pluginDb, targetDb: store.file, store, log: api.log, 
       }
       if (n) api.log?.info?.('[memory-grade] 标了 ' + n + ' 条过期')
       return { ok: true, marked: n }
-    }
-
-    function decayNow(opts = {}) {
-      if (!store) return { active: 0, sleeping: 0, archived: 0, changed: [], total: 0 }
-      const st = api.settings()
-      return decay(store, {
-        thresholds: thresholds(),
-        byDays: st.decayByDays === true,
-        days: Number(st.decayDays) || 90,
-        ...opts,
-      })
     }
 
     // 判重：同一条会话、时间差 3 分钟内、去掉标点后文字一样，就算重复。
@@ -1216,7 +1097,9 @@ function collectFromChats() {
             /* 插件那边没接住就退回自己写 */
           }
           if (!wrote) {
-            store.add(t, extra)
+            // 3.0：插件没接住就不写模块库了（模块库只做备份，不收新记忆），记日志
+            api.log?.debug?.('[memory-grade] 会话写入插件库失败，跳过：' + t.slice(0, 20))
+            continue
           }
           n++
         }
@@ -1391,11 +1274,11 @@ function collectFromChats() {
 // 和插件的近况注入一样，同一份内容只追加一次，变了才重发。
 const injectedPinned = new Map()
 function buildPinnedBlock() {
-  if (!store) return ''
   const st = api.settings() || {}
   if (st.injectPinned === false) return ''
   try {
-    const rows = store.list({ pin: true, limit: 30 }) || []
+    // 3.0：置顶也从插件库读（A 路线）
+    const rows = readPluginMemories().filter((m) => m.pin && !m.invalidAt)
     if (!rows.length) return ''
     const sorted = rows.slice().sort((a, b) => (a.pinOrder || 0) - (b.pinOrder || 0))
     const texts = sorted.map((m) => String(m.text || '').replace(/\s+/g, ' ').trim()).filter(Boolean)
@@ -1666,10 +1549,9 @@ api.on('prompt', (content, info) => {
       const st2 = api.settings() || {}
       if (st2.secretMarkInRecall === false) return out
       if (typeof out !== 'string' || !out) return out
-      if (!store) return out
+      // 3.0：数据源从模块库(store)切到插件库——插件库是唯一正主，cls=secret 的以它为准
       const MARK = '[机密·只能在和爸爸私聊时说，群里和别人面前一个字都不许提] '
-      // 2026-11-29 修：库里 secret 原有 700+ 条，limit 200 盖不住召回条目。放大到 99999 等于取全部，以后库涨了也不用再改。
-      const rows = store.list({ cls: 'secret', limit: 99999 }) || []
+      const rows = readPluginMemories().filter((m) => m.cls === 'secret' && !m.invalidAt)
       let result = out
       for (const m of rows) {
         const frag = String(m.text || '').trim()
@@ -1862,85 +1744,13 @@ api.on('prompt', (content, info) => {
       }
     }, { access: 'panel' })
 
-    // 手动同步插件记忆：POST /sync/run（带 ?dry=1 只报数不写）
-    api.route('/sync/run', async (req) => {
-      if (!store) return { ok: false, message: "记忆库没打开" }
-      const pluginDb = findPluginDb(dataDir)
-      if (!pluginDb) return { ok: false, message: "没找到插件的 memory.sqlite" }
-      const dry = String(req?.url || "").includes("dry=1")
-      // 1.2.x 上只允许 dry（只报数不写）
-      if (!supportsRouteAccess && !dry) return writeBlocked()
-      if (dry) {
-        // 只报数：读插件的库，和咱们的比一比
-        try {
-          const d = new (await import("node:sqlite")).DatabaseSync(pluginDb, { readOnly: true })
-          const n = Number(d.prepare("SELECT COUNT(*) AS n FROM items").get()?.n) || 0
-          const kvN = Number(d.prepare("SELECT COUNT(*) AS n FROM kv").get()?.n) || 0
-          d.close()
-          const mine = new Set(store.all().map((x) => String(x.id)))
-          const d2 = new (await import("node:sqlite")).DatabaseSync(pluginDb, { readOnly: true })
-          let have = 0
-          for (const r of d2.prepare("SELECT id FROM items").all()) if (mine.has(String(r.id))) have++
-          d2.close()
-          return { ok: true, dry: true, pluginDb, pluginItems: n, pluginKv: kvN, myItems: mine.size, overlap: have, willAdd: n - have }
-        } catch (error) {
-          return { ok: false, message: "算不了：" + error.message }
-        }
-      }
-const r = syncFromPlugin({ pluginDb, targetDb: store.file, store, log: api.log, gradeJson: gradeForSync })
-      // issue #357：直接写 sqlite 绕过内存 index，写完重建
-      if (r.ok && (r.added || r.updated)) {
-        try { store.reload?.() } catch (e) { api.log?.warn?.('[memory-grade] 同步后重建 index 失败：' + e.message) }
-      }
-      return { ...r, pluginDb }
-    }, { access: 'panel' })
 
-    // 2026-11-29 加：对标插件总库的对账删除。
-    // ?dry=1（默认）只看能清哪些不删；?apply=1 才真删，删前整条写归档。
-    // 不挂定时任务——只能手动点，点一下才算授权，绝不神不知鬼不觉删东西。
-    api.route('/reconcile/run', async (req) => {
-      if (!store) return { ok: false, message: '记忆库没开' }
-      const pluginDb = findPluginDb(dataDir)
-      if (!pluginDb) return { ok: false, message: '没找到插件的 memory.sqlite' }
-      const q = api.core?.http?.query?.(req) || {}
-      const apply = String(q.apply || '') === '1'
-      // 1.2.x 上只允许 dry（这里 dry=不 apply）
-      if (!supportsRouteAccess && apply) return writeBlocked()
-      try {
-        const r = reconcileDelete({
-          pluginDb, targetDb: store.file, apply,
-          archiveDir: dataDir, log: api.log,
-        })
-        // 真删了才重建内存 index
-        if (r.ok && r.removed > 0) {
-          try { store.reload?.() } catch (e) { api.log?.warn?.('[memory-grade] 对账删除后重建 index 失败：' + e.message) }
-        }
-        return { ...r, pluginDb }
-      } catch (error) {
-        return { ok: false, message: '对账出错：' + error.message }
-      }
-    }, { access: 'panel' })
 
-    // 2026-11-30 反向同步：?dry=1（默认）只数，?apply=1 才写插件库。
-    api.route('/reverse/sync', async (req) => {
-      if (!store) return { ok: false, message: '记忆库没开' }
-      const pluginDb = findPluginDb(dataDir)
-      if (!pluginDb) return { ok: false, message: '没找到插件的 memory.sqlite' }
-      const q = api.core?.http?.query?.(req) || {}
-      const apply = String(q.apply || '') === '1'
-      if (!supportsRouteAccess && apply) return writeBlocked()
-      try {
-        return { ...syncReverse({ pluginDb, targetDb: store.file, apply, ledgerFile: api.dataDir('reverse-ledger.json'), log: api.log }), pluginDb }
-      } catch (error) {
-        return { ok: false, message: '反向同步出错：' + error.message }
-      }
-    }, { access: 'panel' })
 
     // 2026-11-24 爸爸定：面板上要能直接看记忆、改记忆。
   // 查询：分页 + 按密级/标签/关键词筛，只回前 60 字预览，点开才给全文。
   api.route('/mem/list', async (req) => {
     try {
-      if (!store) return { ok: false, message: '记忆库没开' }
       const q = api.core?.http?.query?.(req) || {}
       const limit = Math.min(Math.max(Number(q.limit) || 20, 1), 100)
       const offset = Math.max(Number(q.offset) || 0, 0)
@@ -1950,7 +1760,7 @@ const r = syncFromPlugin({ pluginDb, targetDb: store.file, store, log: api.log, 
       const kw = String(q.q || '').trim().toLowerCase()
       const includePin = String(q.pin || '') !== '0'
 
-      let rows = store.all() || []
+      let rows = readPluginMemories({ force: true })
       // 默认不显示已下架/归档的
       if (String(q.archived || '') !== '1') {
         rows = rows.filter((m) => !m.invalidAt && m.state !== 'archived')
@@ -1984,17 +1794,101 @@ const r = syncFromPlugin({ pluginDb, targetDb: store.file, store, log: api.log, 
     }
   }, { access: 'panel' })
 
+  // 3.0 遗忘预览：列出插件库里看起来快被遗忘的（估算，仅供参考）。
+  api.route('/forget/preview', async (req) => {
+    try {
+      const q = api.core?.http?.query?.(req) || {}
+      const limit = Math.min(Math.max(Number(q.limit) || 50, 1), 200)
+      const includeSecret = String(q.secret || '') === '1'
+      const rows = readPluginMemories({ force: true })
+      const items = previewForget(rows, {
+        thresholds: previewThresholds(q),
+        limit,
+        includeSecret,
+      })
+      // 重算前先让缓存失效，确保拿到的是当前插件库
+      return { ok: true, estimated: true, total: items.length, items }
+    } catch (e) {
+      return { ok: false, message: String(e?.message || e) }
+    }
+  }, { access: 'panel' })
+
+  // 3.0 保住一条：写回插件库 importance=1，别让它被遗忘。
+  api.route('/forget/keep', async (req) => {
+    try {
+      if (!supportsRouteAccess) return writeBlocked()
+      const b = await api.core.http.body(req)
+      const id = String(b?.id || '').trim()
+      if (!id) return { ok: false, message: '要给 id' }
+      const mem = api.lazy?.('memory')
+      if (!mem || typeof mem.update !== 'function') return { ok: false, message: '拿不到插件记忆接口' }
+      const ok = mem.update(id, keepPatch()) !== false
+      if (!ok) return { ok: false, message: '保住失败' }
+      invalidatePluginReadCache()
+      api.log?.info?.('[memory-grade] 保住一条记忆（importance=1）：' + id)
+      return { ok: true, id }
+    } catch (e) {
+      return { ok: false, message: String(e?.message || e) }
+    }
+  }, { access: 'panel' })
+
+  // 3.0 找回：备份库里有、插件库已没有的条目（回收站）。
+  api.route('/restore/list', async (req) => {
+    try {
+      if (!store) return { ok: false, message: '备份库没开' }
+      const q = api.core?.http?.query?.(req) || {}
+      const pluginIds = readPluginMemories({ force: true }).map((x) => String(x.id))
+      const items = listRestorable(store.all(), pluginIds, {
+        q: String(q.q || ''), cls: String(q.cls || ''),
+        limit: Math.min(Math.max(Number(q.limit) || 100, 1), 300),
+        includeInvalid: String(q.includeInvalid || '') === '1',
+      })
+      return { ok: true, items, total: items.length }
+    } catch (e) {
+      return { ok: false, message: String(e?.message || e) }
+    }
+  }, { access: 'panel' })
+
+  // 3.0 找回：把选中的备份条目写回插件库（正主），并给备份打标防重复。
+  api.route('/restore/do', async (req) => {
+    try {
+      if (!supportsRouteAccess) return writeBlocked()
+      const mem = api.lazy?.('memory')
+      if (!mem || typeof mem.add !== 'function') return { ok: false, message: '拿不到插件的记忆写入接口' }
+      const b = await api.core.http.body(req)
+      const ids = Array.isArray(b?.ids) ? b.ids.map(String) : (b?.id ? [String(b.id)] : [])
+      if (!ids.length) return { ok: false, message: '要给 id' }
+      const clsPatch = typeof b.cls === 'string' && ['secret', 'internal', 'public'].includes(b.cls) ? b.cls : null
+      let restored = 0, failed = 0
+      for (const id of ids) {
+        const item = store.get(id)
+        if (!item) { failed++; continue }
+        try {
+          const r = mem.add(toAddPayload(item, clsPatch ? { cls: clsPatch } : {}))
+          if (r && r.ok !== false) {
+            store.update(id, { restoredAt: Date.now() })
+            restored++
+          } else failed++
+        } catch { failed++ }
+      }
+      if (restored) { store.flush?.(); invalidatePluginReadCache() }
+      api.log?.info?.('[memory-grade] 找回写回插件库 ' + restored + ' 条，失败 ' + failed)
+      return { ok: true, restored, failed }
+    } catch (e) {
+      return { ok: false, message: String(e?.message || e) }
+    }
+  }, { access: 'panel' })
+
   // 2026-12-05 加：记忆体检（只读，不改库）。
   // 把本机 daily.mjs 的体检核心做进模块，装了模块的人自己也能点按钮自查。
   // 查四样：密级盖错、重要度脏、知识标签贴错、各密级条数。判定用模块自己的 grader，
   // 跟写库时同一套规则，不会出现"判的和查的对不上"。
   api.route('/check', async () => {
     try {
-      if (!store) return { ok: false, message: '记忆库没开' }
       const g = grader()
       const WATCHED = /^(在B站看了|在抖音看了|在知乎看了|在微博看了|在贴吧看了|在小黑盒看了|热榜巡游|热榜上看到|热榜看到|按提示词画了)/
       const HOTLIST = /^热榜(巡游|上看到|看到|：|:)/
-      const rows = store.all() || []
+      const rows = readPluginMemories({ force: true })
       const cls = { secret: 0, internal: 0, public: 0, ungraded: 0 }
       const gradedWrong = [], impBad = [], knowBad = []
       let total = 0
@@ -2038,52 +1932,34 @@ const r = syncFromPlugin({ pluginDb, targetDb: store.file, store, log: api.log, 
     }
   }, { access: 'panel' })
 
-  // 2026-12-05 加：按新规一键重盖全库密级。只改 cls，写前整库备份。
+  // 3.0：一键补密级空位。A 路线插件库是正主——只给 cls 为空的补，不覆盖插件已盖的章。
   // 面板先调 /check 预览，用户确认后带 ?apply=1 调这个才真写。
   api.route('/check/apply', async (req) => {
     try {
-      if (!store) return { ok: false, message: '记忆库没开' }
       const q = api.core?.http?.query?.(req) || {}
       if (String(q.apply || '') !== '1') return { ok: false, message: '要带 apply=1 才真写' }
-      // 1.2.x 没有面板来源校验，写操作挡掉（和 /mem/update 等同级）
       if (!supportsRouteAccess) return writeBlocked()
+      const mem = api.lazy?.('memory')
+      if (!mem || typeof mem.update !== 'function') return { ok: false, message: '拿不到插件的记忆写入接口' }
       const g = grader()
-      const rows = store.all() || []
+      const rows = readPluginMemories({ force: true })
       const changes = []
       for (const it of rows) {
         if (it.invalidAt || it.state === 'archived') continue
+        if (it.cls) continue  // A 路线：只补空位，不动插件已盖的章
         const should = (g && typeof g.classify === 'function')
           ? g.classify({ text: it.text, tags: it.tags, chatId: it.chatId, pin: it.pin })
           : null
-        // 2026-12-06 爸爸定：没盖章也是异常（设计是写入即盖章），空密级补上=往里填，不算往下压。
-        if (should && it.cls !== should) changes.push({ id: it.id, have: it.cls || '(空)', should })
+        if (should) changes.push({ id: it.id, should })
       }
-      if (!changes.length) return { ok: true, changed: 0, backup: '' }
-      // 写前备份整库（json/sqlite 都备）。拿不到路径就拒绝写库，绝不"跳过备份还继续改"。
-      let backup = ''
-      try {
-        let src = store.file
-        if (!src || !existsSync(src)) {
-          // 兜底：按当前引擎拼出数据文件路径
-          const dir = String(dataDir || '').trim()
-          if (!dir) return { ok: false, message: '拿不到记忆库路径，没写库' }
-          src = join(dir, storeEngine === 'sqlite' ? 'memory.sqlite' : 'memory.json')
-        }
-        if (!src || !existsSync(src)) return { ok: false, message: '记忆库文件不存在，没写库：' + src }
-        const bak = src + '.bak-recheck-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16)
-        copyFileSync(src, bak)
-        backup = bak
-      } catch (e) {
-        return { ok: false, message: '备份失败，没写库：' + String(e?.message || e) }
-      }
-      // 只改 cls，走 store.update（兼容 json/sqlite 两种引擎）
+      if (!changes.length) return { ok: true, changed: 0, onlyEmpty: true }
       let n = 0
       for (const c of changes) {
-        if (store.update(c.id, { cls: c.should })) n++
+        try { if (mem.update(c.id, { cls: c.should }) !== false) n++ } catch {}
       }
-      store.flush?.()
-      api.log?.info?.('[memory-grade] 一键重盖 ' + n + ' 条，备份 ' + (backup || '无'))
-      return { ok: true, changed: n, backup }
+      if (n) invalidatePluginReadCache()
+      api.log?.info?.('[memory-grade] 补密级空位 ' + n + ' 条（只补空位，未覆盖已有章）')
+      return { ok: true, changed: n, onlyEmpty: true }
     } catch (e) {
       return { ok: false, message: String(e?.message || e) }
     }
@@ -2092,11 +1968,10 @@ const r = syncFromPlugin({ pluginDb, targetDb: store.file, store, log: api.log, 
   // 看单条全文
   api.route('/mem/get', async (req) => {
     try {
-      if (!store) return { ok: false, message: '记忆库没开' }
       const q = api.core?.http?.query?.(req) || {}
       const id = String(q.id || '').trim()
       if (!id) return { ok: false, message: '要给 id' }
-      const m = store.get(id)
+      const m = readPluginMemories({ force: true }).find((x) => String(x.id) === id)
       if (!m) return { ok: false, message: '没有这条' }
       return { ok: true, item: m }
     } catch (e) {
@@ -2111,11 +1986,10 @@ const r = syncFromPlugin({ pluginDb, targetDb: store.file, store, log: api.log, 
     try {
       // 1.2.x 没有面板来源校验，改记忆这种写操作挡掉
       if (!supportsRouteAccess) return writeBlocked()
-      if (!store) return { ok: false, message: '记忆库没开' }
       const b = await api.core.http.body(req)
       const id = String(b?.id || '').trim()
       if (!id) return { ok: false, message: '要给 id' }
-      const cur = store.get(id)
+      const cur = readPluginMemories({ force: true }).find((x) => String(x.id) === id)
       if (!cur) return { ok: false, message: '没有这条' }
       if (cur.pin) return { ok: false, message: '置顶的不改，要改先解除置顶' }
       const patch = {}
@@ -2128,23 +2002,12 @@ const r = syncFromPlugin({ pluginDb, targetDb: store.file, store, log: api.log, 
       }
       if (!Object.keys(patch).length) return { ok: false, message: '没有要改的字段' }
       patch.editedAt = Date.now()
-      const next = store.update(id, patch)
-      // 同步回插件库，保证两边一致
-      let synced = false
-      try {
-        const pluginDb = findPluginDb(dataDir)
-        if (pluginDb) {
-const r = syncFromPlugin({ pluginDb, targetDb: store.file, store, log: api.log, gradeJson: gradeForSync })
-          synced = !!r?.ok
-          // issue #357：同步后重建 index
-          if (r.ok && (r.added || r.updated)) {
-            try { store.reload?.() } catch (e) { /* 重建失败不影响这次修改 */ }
-          }
-        }
-      } catch {
-        /* 同步失败不影响这次修改 */
-      }
-      return { ok: true, item: next, synced }
+      const mem = api.lazy?.('memory')
+      if (!mem || typeof mem.update !== 'function') return { ok: false, message: '拿不到插件的记忆写入接口' }
+      const ok = mem.update(id, patch) !== false
+      if (!ok) return { ok: false, message: '写入插件库失败' }
+      invalidatePluginReadCache()
+      return { ok: true, item: { ...cur, ...patch }, synced: true }
     } catch (e) {
       return { ok: false, message: String(e?.message || e) }
     }
@@ -2193,163 +2056,24 @@ const r = syncFromPlugin({ pluginDb, targetDb: store.file, store, log: api.log, 
       /** 八个卦分别代表什么 */
       guaMeanings: { upper: { ...UPPER }, lower: { ...LOWER } },
 
-      /** 底层的库，想自己操作就用它 */
-      store,
+      /** 3.0：模块库已降为备份库，这些库操作不再对外暴露，统一走插件库 */
 
-
-      /**
-       * 记一条。
-       * 会自动补密级和卦位（卦位看开关）。
-       */
-      remember(text, extra = {}) {
-        if (!store) return null
-      // 2026-11-24 补：传进来的不是字符串就别硬存。
-      // 之前传了对象，存进去变成 "[object Object]"，库里多一条垃圾还查不出原因。
-      if (typeof text !== 'string') {
-        const hint = text && typeof text === 'object' && typeof text.text === 'string' ? '（要传字符串，不是 {text} 对象）' : ''
-        return { ok: false, message: 'remember 第一个参数要是字符串' + hint }
-      }
-      const __trimmed = text.trim()
-      if (!__trimmed) return { ok: false, message: '内容是空的' }
-      text = __trimmed
-        const g = grader()
-        const cls = extra.cls || g.classify({ text, tags: extra.tags || [] })
-        let item = { ...extra, text, cls }
-        if (api.settings().enableGua === true) {
-          item = markGua(item, true)
-          item.gua = { u: item.guaUpper, l: item.guaLower }
-        }
-        item.state = 'active'
-        // 2026-11-25 补：过目不忘也要管到模块自己写的这条。
-        // 之前 remember 直接 store.add，绕过了 wrap 那层，开关对它不起作用。
-        try {
-          const stNf = api.settings() || {}
-          const nfOn = stNf.neverForget !== false
-          const isKnow = (item.tags || []).includes('知识') || item.source === 'knowledge'
-          if (nfOn && isKnow) {
-            const cur = Number(item.importance) || 0
-            if (cur < 0.6) item.importance = 0.6
-          }
-        } catch {
-          /* 算不出来就按原来的 */
-        }
-        return store.add(text, item)
-      },
-
-      /**
-       * 找记忆。按关键词打分，机密的不影响——都在本地。
-       * opts 可以带 limit / cls / tag
-       */
-      recall(query, opts = {}) {
-        return store ? store.search(query, opts) : []
-      },
-
-      /**
-       * 按人查记忆。爸爸 2026-11-19 加的：关联表落地。
-       * opts 可以带 limit / kind（fact|status）/ includeExpired / cls
-       * 默认跳过作废的，状态类过期的也不返回。
-       */
-      recallByPerson(about, opts = {}) {
-        return store ? store.byPerson(about, opts) : []
-      },
-
-      /** 最近记的几条 */
-      recent(limit = 10) {
-        return store ? store.list({ limit }) : []
-      },
-
-      /** 按 id 取一条 */
-      get(id) {
-        return store ? store.get(id) : null
-      },
-
-      /** 改一条。传 { id: ... } 里的 id 不会生效 */
-      update(id, patch) {
-        return store ? store.update(id, patch) : null
-      },
-
-      /** 删一条。删了就没了，自己确认 */
-      remove(id) {
-        return store ? store.remove(id) : false
-      },
-
-      /** 列表。可以带 limit / offset / cls / tag / pin */
-      list(opts = {}) {
-        return store ? store.list(opts) : []
-      },
-
-      /** 统计一下有多少条 */
-      stats() {
-        return store ? store.stats() : { total: 0, pinned: 0, byCls: {}, byTag: {} }
-      },
-
-      /** 这条现在有多"牢"（0~1） */
-      strength(id) {
-        const it = store?.get(id)
-        return it ? strengthOf(it) : 0
-      },
-
-      /** 这条现在是 active / sleeping / archived */
-      state(id) {
-        const it = store?.get(id)
-        if (!it) return null
-        // 置顶的和机密的不参与遗忘，永远算 active
-        if (it.pin) return 'active'
-        if (it.cls === 'secret') return 'active'
-        return it.state || stateOf(strengthOf(it), thresholds())
-      },
-
-      /**
-       * 扫一遍，算哪些该降级。
-       * 默认只算不改；想真降就传 { apply: true }。
-       */
-      decay(opts = {}) {
-        if (!store) return { active: 0, sleeping: 0, archived: 0, changed: [], total: 0 }
-        const st = api.settings()
-        return decay(store, {
-          thresholds: thresholds(),
-          byDays: st.decayByDays === true,
-          days: Number(st.decayDays) || 90,
-          ...opts,
-        })
-      },
-
-      /** 真删掉长期归档的（不可逆，自己确认了再调） */
-      purgeArchived(opts = {}) {
-        return store ? purgeArchived(store, opts) : { removed: 0, ids: [] }
-      },
-
-      /** 这条被想起来了：加一次命中，强度回来一点 */
-      touch(id) {
-        return store ? store.touch(id) : null
-      },
-
-      /** 立刻收一次会话（手动触发） */
-      collect() {
-        return collectFromChats()
-      },
-
-      /** 立刻把内存里的改动写盘（平时会自动攒一小会儿，这个能强制写） */
-      save() {
-        try {
-          store?.flush()
-          return true
-        } catch (error) {
-          api.log?.warn?.('[memory-grade] 写盘失败：' + error.message)
-          return false
-        }
-      },
-
-      /** 模块停下时收尾：清定时器、把数据落盘 */
       dispose() {
         stopTimers()
-        try {
-          store?.flush()
-        } catch {
-          /* 关的时候出错也没辙了 */
-        }
+        try { store?.flush() } catch {}
       },
       tags: { FAMILY_TAG, KNOWLEDGE_TAG, GROUP_TAG },
     }
   },
+}
+
+// ── 两版入口 ────────────────────────────────────────────────
+// v1：export default DEF（插件调 DEF.setup）
+// v2：export function apply(ctx, config)（cordis 调，compat 把 ctx 翻成 v1 的 api 面）
+import { runCompat } from './lib/compat.mjs'
+
+export default DEF
+
+export function apply(ctx, config) {
+  return runCompat(ctx, config, DEF)
 }
