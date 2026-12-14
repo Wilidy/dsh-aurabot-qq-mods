@@ -19,10 +19,10 @@ import { tryHandle } from './lib/executor.mjs'
 
 const ID = 'family-tasks'
 
-export default {
+const DEF = {
   id: ID,
   name: '家人代办',
-  version: '0.1.0',
+  version: '1.0.0',
   api: 1,
   description: '在不改变私聊权限的情况下，把设置的家人 QQ 吩咐给大肥鱼的任务转交给主人私聊来做。主人点头后，做完向家人 QQ 反馈结果。',
   panel: 'panel.js',
@@ -277,4 +277,15 @@ export default {
       },
     }
   },
+}
+
+// ── 两版入口 ────────────────────────────────────────────────
+// v1：export default DEF（插件调 DEF.setup）
+// v2：export function apply(ctx, config)（cordis 调，compat 把 ctx 翻成 v1 的 api 面）
+import { runCompat } from './lib/compat.mjs'
+
+export default DEF
+
+export function apply(ctx, config) {
+  return runCompat(ctx, config, DEF)
 }
