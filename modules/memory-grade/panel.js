@@ -2,6 +2,40 @@
 // 契约同其他模块：整份源码给面板执行（React/h/ui/call 四个入参），最后 return 一个组件函数。
 // call('/path') 走 /ext/memory-grade/<path>，和 index.mjs 里 api.route 注册的对上。
 
+// 可折叠卡片：默认收起，展开状态记在 localStorage，刷新后还在。
+// 用原生 details/summary，跟 1.3.0 面板自带的折叠一致，不引新组件。
+const FOLD_KEY = 'mg-fold-state'
+const readFold = () => {
+  try { return JSON.parse(localStorage.getItem(FOLD_KEY) || '{}') || {} } catch (e) { return {} }
+}
+const FoldCard = ({ id, title, desc, children }) => {
+  // 非受控：展开状态交给原生 details 管，只在挂载时给一次初始值，
+  // onToggle 时把状态写进 localStorage。避免受控 open 与原生展开打架反复横跳。
+  const ref = React.useRef(null)
+  React.useEffect(() => {
+    if (ref.current) ref.current.open = !!readFold()[id]
+  }, [])
+  const onToggle = (e) => {
+    const all = readFold()
+    all[id] = e.target.open
+    try { localStorage.setItem(FOLD_KEY, JSON.stringify(all)) } catch (err) {}
+  }
+  return h('details', {
+    ref: ref,
+    onToggle: onToggle,
+    style: { border: '1px solid var(--ab-border, #e3e8ec)', borderRadius: 8, marginBottom: 10 },
+  },
+    h('summary', {
+      style: { cursor: 'pointer', padding: '10px 12px', fontWeight: 600, listStyle: 'none', display: 'flex', alignItems: 'center', gap: 6 },
+    },
+      h('span', { style: { color: 'var(--ab-muted, #888)', fontSize: 12 } }, '▸'),
+      h('span', null, title),
+      desc ? h('span', { className: 'ab-muted ab-small', style: { fontWeight: 400, marginLeft: 6 } }, '— ' + desc) : null),
+    h('div', { style: { padding: '0 12px 12px' } }, children)
+  )
+}
+
+
 return function MemoryGradePanel({ toast }) {
   const [inbox, setInbox] = React.useState(null)
   const [stats, setStats] = React.useState(null)
@@ -108,38 +142,6 @@ return function MemoryGradePanel({ toast }) {
   const fmt = (ts) =>
     ts ? new Date(ts).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''
 
-  // 可折叠卡片：默认收起，展开状态记在 localStorage，刷新后还在。
-  // 用原生 details/summary，跟 1.3.0 面板自带的折叠一致，不引新组件。
-  const FOLD_KEY = 'mg-fold-state'
-  const readFold = () => {
-    try { return JSON.parse(localStorage.getItem(FOLD_KEY) || '{}') || {} } catch (e) { return {} }
-  }
-  const FoldCard = ({ id, title, desc, children }) => {
-    // 非受控：展开状态交给原生 details 管，只在挂载时给一次初始值，
-    // onToggle 时把状态写进 localStorage。避免受控 open 与原生展开打架反复横跳。
-    const ref = React.useRef(null)
-    React.useEffect(() => {
-      if (ref.current) ref.current.open = !!readFold()[id]
-    }, [])
-    const onToggle = (e) => {
-      const all = readFold()
-      all[id] = e.target.open
-      try { localStorage.setItem(FOLD_KEY, JSON.stringify(all)) } catch (err) {}
-    }
-    return h('details', {
-      ref: ref,
-      onToggle: onToggle,
-      style: { border: '1px solid var(--ab-border, #e3e8ec)', borderRadius: 8, marginBottom: 10 },
-    },
-      h('summary', {
-        style: { cursor: 'pointer', padding: '10px 12px', fontWeight: 600, listStyle: 'none', display: 'flex', alignItems: 'center', gap: 6 },
-      },
-        h('span', { style: { color: 'var(--ab-muted, #888)', fontSize: 12 } }, '▸'),
-        h('span', null, title),
-        desc ? h('span', { className: 'ab-muted ab-small', style: { fontWeight: 400, marginLeft: 6 } }, '— ' + desc) : null),
-      h('div', { style: { padding: '0 12px 12px' } }, children)
-    )
-  }
 
   const dryRun = async () => {
     setBusy('dry')
