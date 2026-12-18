@@ -16,15 +16,16 @@ import { join } from 'node:path'
 import { openStore } from './lib/store.mjs'
 import { classify, isTask } from './lib/classify.mjs'
 import { tryHandle } from './lib/executor.mjs'
+import { createTechLog } from './lib/techlog.mjs'
 
 const ID = 'family-tasks'
 
 const DEF = {
   id: ID,
   name: '家人代办',
-  version: '1.0.0',
+  version: '1.1.0',
   api: 1,
-  description: '在不改变私聊权限的情况下，把设置的家人 QQ 吩咐给大肥鱼的任务转交给主人私聊来做。主人点头后，做完向家人 QQ 反馈结果。',
+  description: '在不改变私聊权限的情况下，把设置的家人 QQ 吩咐给大肥鱼的任务转交给主人私聊来做。主人点头后，做完向家人 QQ 反馈结果。带本地技术日志，重复活干之前能先过一遍口径和坑。',
   panel: 'panel.js',
 
   defaults: {
@@ -81,6 +82,15 @@ const DEF = {
     } catch (e) {
       api.log?.warn?.('[family-tasks] 流水库开不了：' + e.message)
       return
+    }
+
+    // 本地技术日志：重复活干之前先过一遍口径和坑
+    let techlog = null
+    try {
+      techlog = createTechLog(api.dataDir())
+      log('技术日志就绪：' + techlog.path)
+    } catch (e) {
+      api.log?.warn?.('[family-tasks] 技术日志开不了：' + e.message)
     }
 
     reloadConfig()
@@ -236,8 +246,41 @@ const DEF = {
           owner: owner || '',
           total: store.count(),
           pending: store.pending(50),
+          techlog: techlog ? techlog.info() : null,
         }
       })
+
+    // 本地技术日志：读全文。干重复活之前先过一遍。
+    const offTechlogRead =
+      api.route &&
+      api.route('/techlog', async () => {
+        if (!techlog) return { ok: false, message: '技术日志不可用' }
+        try {
+          return { ok: true, text: techlog.read(), file: techlog.path }
+        } catch (e) {
+          return { ok: false, message: e.message }
+        }
+      })
+
+    // 追加一段；自动备份原文件。text 走 body.text / body.content。
+    const offTechlogAppend =
+      api.route &&
+      api.route('/techlog/append', async (req) => {
+        if (!techlog) return { ok: false, message: '技术日志不可用' }
+        let body = {}
+        try {
+          body = (await api.core.http.body(req)) || {}
+        } catch {
+          body = req || {}
+        }
+        const text = body.text ?? body.content ?? ''
+        try {
+          return techlog.append(text)
+        } catch (e) {
+          return { ok: false, message: e.message }
+        }
+      })
+
     const offRouteReload =
       api.route &&
       api.route('/reload', async () => {
@@ -265,6 +308,8 @@ const DEF = {
           offRouteReload && offRouteReload()
           offRouteGet && offRouteGet()
           offRouteSet && offRouteSet()
+          offTechlogRead && offTechlogRead()
+          offTechlogAppend && offTechlogAppend()
         } catch {
           /* 忽略 */
         }
