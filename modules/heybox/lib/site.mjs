@@ -41,6 +41,9 @@ const DEFAULT_STATE = {
   topics: { fetchedAt: 0, date: '', list: [] },
   // 话题缓存：每天扫一次信息流，收集创作活动 + 普通话题（都带热度）
   acts: { fetchedAt: 0, date: '', list: [], plain: [] },
+  // 喜加一播报：已经播报过的 linkId（去重，避免一天内重复推同一条）
+  freeGameSeen: [],
+  freeGameLastAt: 0,
 }
 const RETRY_BACKOFF_MS = [2, 5, 15, 30, 60, 120].map((n) => n * 60_000)
 // 一帖挂几个话题：主人定的规则 —— 活动和普通**不互斥**，但**共享总共 3 个名额**，
@@ -330,6 +333,101 @@ export function createHeybox({ getConfig, setCookie, hub, memory, log, proactive
         : '信息流是空的',
       links: list,
     }
+  }
+
+  // ── 喜加一播报 ───────────────────────────────────────────────────────
+  // 从小黑盒信息流 + 搜索里挑出「喜加一 / 限时免费」这类帖子，去重后播报给
+  // 配置里指定的私聊号和群号。只读，不点赞不评论，一天跑一次（由 index 的定时器触发）。
+
+  // 判定一条帖子标题是不是「喜加一」。默认词表可被配置覆盖。
+  const DEFAULT_FREE_GAME_WORDS = ['喜加一', '喜加1', '免费领', '免费玩', '限时免费', '限免', '免费送', '0元', '免费领取', '白嫖']
+  function freeGameKeywords(c) {
+    const raw = c.freeGameKeywords
+    const arr = Array.isArray(raw) ? raw : String(raw || '').split(/[,，\s]+/).filter(Boolean)
+    return arr.length ? arr : DEFAULT_FREE_GAME_WORDS
+  }
+  function isFreeGameTitle(title, words) {
+    const t = String(title || '')
+    return words.some((w) => w && t.includes(String(w)))
+  }
+
+  /**
+   * 扫信息流 + 搜索，挑出喜加一帖子，按 linkId 去重。
+   * @returns {{ok, list, message}}
+   */
+  async function checkFreeGames() {
+    const c = getConfig().heybox || {}
+    const words = freeGameKeywords(c)
+    const found = new Map()
+    // 1) 信息流首页（只读，一次请求）
+    try {
+      for (const x of await feed(0)) {
+        if (isFreeGameTitle(x.title, words)) found.set(x.linkId, x)
+      }
+    } catch (e) { log?.warn?.('喜加一：扫信息流失败 ' + e.message) }
+    // 2) 搜索关键词（最多两个，避免触发风控；被挡就跳过，不硬试）
+    const queries = ['喜加一', '限时免费']
+    for (const q of queries.slice(0, 2)) {
+      try {
+        const r = await search(q, 15, { sort: 'add_time', timeRange: '1d' })
+        if (r.blocked || !r.ok) break // 遇到风控，停止后续请求
+        for (const x of (r.list || [])) {
+          if (x.linkId && isFreeGameTitle(x.title, words)) {
+            found.set(x.linkId, { linkId: x.linkId, title: x.title, author: '', likes: x.likes, comments: x.comments })
+          }
+        }
+      } catch (e) { log?.warn?.('喜加一：搜「' + q + '」失败 ' + e.message); break }
+    }
+    // 3) 去掉已经播报过的
+    const st = readState()
+    const seen = new Set(st.freeGameSeen || [])
+    const list = [...found.values()].filter((x) => !seen.has(x.linkId))
+    return {
+      ok: true,
+      list,
+      message: list.length ? list.map((x) => `· ${x.title}`).join('\n') : '这次没看到新的喜加一',
+    }
+  }
+
+  /**
+   * 播报：调 checkFreeGames，把新命中的帖子发给指定私聊号和群号，然后记进去重。
+   * 目标号留空就跳过那一侧。走 hub.sendText，和「分享给主人」同一条链路。
+   */
+  async function broadcastFreeGames() {
+    const c = getConfig().heybox || {}
+    if (c.freeGameEnabled === false) return { ok: false, skipped: true, message: '喜加一播报没打开' }
+    // 私聊号 / 群号都支持多个：逗号（中英文）或空格分隔，自动去重
+    const splitTargets = (raw, prefix) => String(raw || '')
+      .split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean)
+      .map((id) => prefix + id)
+    const targets = [...new Set([
+      ...splitTargets(c.freeGamePrivate, 'private:'),
+      ...splitTargets(c.freeGameGroup, 'group:'),
+    ])]
+    if (!targets.length) return { ok: false, skipped: true, message: '没填私聊号或群号，不播报' }
+
+    const r = await checkFreeGames()
+    if (!r.list.length) return { ok: true, sent: 0, hits: 0, message: r.message }
+    const lines = ['【小黑盒 · 喜加一播报】'].concat(
+      r.list.slice(0, 10).map((x) => `· ${x.title}\n  ${WEB_BASE}/app/bbs/link/${x.linkId}`)
+    )
+    const text = lines.join('\n')
+    let sent = 0
+    for (const to of targets) {
+      try {
+        const out = await hub.sendText(to, text)
+        if (out?.message_id != null || out !== false) sent += 1
+        else log?.warn?.('喜加一播报发往 ' + to + ' 失败')
+      } catch (e) { log?.warn?.('喜加一播报发往 ' + to + ' 出错：' + e.message) }
+    }
+    // 不管发给谁，只要发出去就记去重，别第二天还推同一条
+    if (sent > 0) {
+      const st = readState()
+      st.freeGameSeen = [...new Set([...(st.freeGameSeen || []), ...r.list.map((x) => x.linkId)])].slice(-300)
+      st.freeGameLastAt = nowMs()
+      writeState(st)
+    }
+    return { ok: true, sent, hits: r.list.length, message: `喜加一播报：${r.list.length} 条，发往 ${sent} 个目标` }
   }
 
   function findComments(value, depth = 0) {
@@ -2398,5 +2496,6 @@ export function createHeybox({ getConfig, setCookie, hub, memory, log, proactive
     risk, clearRisk, qrStart, qrPoll, verifyStart, verifyFinish, verifyShow, shareToOwner, hasLogin, dispose,
     linkIdOf, postBrief, POST_STYLES, DEFAULT_POST_STYLE, runDuty, availableImages, planImages,
     maybeAutoPost, pendingPosts, postWindowOpen,
+    checkFreeGames, broadcastFreeGames,
   }
 }

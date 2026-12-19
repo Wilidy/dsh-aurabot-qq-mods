@@ -11,7 +11,7 @@ const { profileToolVisible, profilePermits } = __lib('chat/access.js')
 export default {
   id: 'heybox',
   name: '刷小黑盒',
-  version: '1.6.3',
+  version: '1.7.0',
   api: 1,
   description: '用主人的账号逛小黑盒：看帖子和热评，点赞、评论、发帖。支持谷时逛、扫码登录和浏览器验证。',
   tab: 'heybox',
@@ -28,6 +28,13 @@ export default {
 
     // 定时自己逛一圈（只读，不写）
     api.every(60_000, () => hb.tick({ memory: api.use('memory'), owner: api.config().ownerName || '' }), '刷小黑盒')
+
+    // 喜加一播报：一天一次。开关和目标号在面板「内容平台 · 小黑盒」里配。
+    // 启动时先错开 3 分钟再跑首轮，避免和上面那条 60s 心跳挤在一起；之后每 24h 一轮。
+    setTimeout(() => {
+      try { hb.broadcastFreeGames() } catch (e) { api.log?.warn?.('喜加一首轮播报出错：' + e.message) }
+    }, 180_000).unref?.()
+    api.every(86_400_000, () => hb.broadcastFreeGames(), '小黑盒喜加一播报')
 
     api.tool(({ chat, sessionId }) => {
       const cfg = api.config()
@@ -197,6 +204,9 @@ export default {
     })
     api.route('/heybox/run', async () => hb.browse())
     api.route('/heybox/clear-quota', async () => hb.clearQuota())
+    // 喜加一播报：手动看命中 / 立即播报一次（面板按钮用）
+    api.route('/heybox/freegame/check', async () => hb.checkFreeGames())
+    api.route('/heybox/freegame/broadcast', async () => hb.broadcastFreeGames())
     api.route('/heybox/styles', async () => ({ ok: true, styles: hb.POST_STYLES, default: hb.DEFAULT_POST_STYLE }))
     api.route('/heybox/risk', async () => ({ ok: true, risk: hb.risk() }))
     api.route('/heybox/risk/clear', async () => hb.clearRisk())
