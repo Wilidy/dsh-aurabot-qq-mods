@@ -94,17 +94,25 @@ function makeFillCls(gradeJson) {
  * JSON 后端：把插件 sqlite 里的条目按 id 合并进模块的 JSON 库。
  * 只读打开插件库，不动它一个字。同步进来的镜像条目同样补 cls 空位（#498）。
  */
-function syncIntoJsonStore({ pluginDb, store, log, gradeJson }) {
-  let src
-  try {
-    src = new DatabaseSync(pluginDb, { readOnly: true })
-  } catch (error) {
-    return { ok: false, added: 0, updated: 0, total: 0, message: '打不开插件库：' + error.message }
+function syncIntoJsonStore({ pluginDb, store, log, gradeJson, srcItems }) {
+  // 3.1.0：v2 下由调用方直接传 items（bot_memory 表读出来的），不打开 sqlite
+  let rows = srcItems
+  let src = null
+  if (!rows) {
+    try {
+      src = new DatabaseSync(pluginDb, { readOnly: true })
+    } catch (error) {
+      return { ok: false, added: 0, updated: 0, total: 0, message: '打不开插件库：' + error.message }
+    }
+    rows = []
+    for (const r of src.prepare('SELECT id, json FROM items').all()) {
+      rows.push({ id: String(r.id), json: String(r.json) })
+    }
   }
   try {
     const fillCls = makeFillCls(gradeJson)
     const items = []
-    for (const r of src.prepare('SELECT id, json FROM items').all()) {
+    for (const r of rows) {
       try {
         const d = JSON.parse(String(r.json))
         if (!d || typeof d !== 'object') continue
@@ -134,15 +142,16 @@ function syncIntoJsonStore({ pluginDb, store, log, gradeJson }) {
     return { ok: false, added: 0, updated: 0, total: 0, message: '同步 JSON 库失败：' + error.message }
   } finally {
     try {
-      src.close()
+      src?.close()
     } catch {
       /* 关不掉也算了 */
     }
   }
 }
 
-export function syncFromPlugin({ pluginDb, targetDb, store, log, gradeJson } = {}) {
-  if (!pluginDb || !targetDb) return { ok: false, added: 0, updated: 0, total: 0, message: '没给路径' }
+export function syncFromPlugin({ pluginDb, targetDb, store, log, gradeJson, srcItems } = {}) {
+  // 3.1.0：v2 下没有 pluginDb，改为直接传 srcItems（bot_memory 读出来的 [{id,json}]）
+  if ((!pluginDb && !srcItems) || !targetDb) return { ok: false, added: 0, updated: 0, total: 0, message: '没给路径' }
 
   const fillCls = makeFillCls(gradeJson)
 
@@ -166,13 +175,16 @@ export function syncFromPlugin({ pluginDb, targetDb, store, log, gradeJson } = {
     if (!store || typeof store.importItems !== 'function') {
       return { ok: false, added: 0, updated: 0, total: 0, message: '目标库不是 sqlite，store 也没提供 importItems' }
     }
-    return syncIntoJsonStore({ pluginDb, store, log, gradeJson })
+    return syncIntoJsonStore({ pluginDb, store, log, gradeJson, srcItems })
   }
 
   let src
+  let srcRows = srcItems
   try {
-    // 只读打开，绝不改插件的库
-    src = new DatabaseSync(pluginDb, { readOnly: true })
+    if (!srcRows) {
+      // 只读打开，绝不改插件的库
+      src = new DatabaseSync(pluginDb, { readOnly: true })
+    }
   } catch (error) {
     return { ok: false, added: 0, updated: 0, total: 0, message: '打不开插件库：' + error.message }
   }
@@ -186,7 +198,7 @@ export function syncFromPlugin({ pluginDb, targetDb, store, log, gradeJson } = {
     // 先把插件那边的东西全读出来（读的时候还开着源连接）
     const srcItems = []
     try {
-      for (const r of src.prepare('SELECT id, json FROM items').all()) {
+      for (const r of (srcRows || [])) {
         srcItems.push({ id: String(r.id), json: String(r.json) })
       }
     } catch (error) {
@@ -195,21 +207,21 @@ export function syncFromPlugin({ pluginDb, targetDb, store, log, gradeJson } = {
 
     const srcKv = []
     try {
-      for (const r of src.prepare('SELECT key, json FROM kv').all()) srcKv.push({ key: String(r.key), json: String(r.json) })
+      if (src) for (const r of src.prepare('SELECT key, json FROM kv').all()) srcKv.push({ key: String(r.key), json: String(r.json) })
     } catch {
       /* 没 kv 表就算了 */
     }
 
     const srcMeta = []
     try {
-      for (const r of src.prepare('SELECT key, json FROM meta').all()) srcMeta.push({ key: String(r.key), json: String(r.json) })
+      if (src) for (const r of src.prepare('SELECT key, json FROM meta').all()) srcMeta.push({ key: String(r.key), json: String(r.json) })
     } catch {
       /* 没 meta 表就算了 */
     }
 
     // 源库读完，关掉，别占着文件
     try {
-      src.close()
+      src?.close()
     } catch {}
     src = null
 

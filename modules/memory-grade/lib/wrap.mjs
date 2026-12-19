@@ -286,6 +286,12 @@ export function wrapMemoryAdd(memory, getSettings, opts = {}) {
         tags,
         __stamped: true,
       }
+      // 3.1.0 V2：v2 下补 cls 走不了「写完再改库」（getDbFile 拿不到 memory.sqlite），
+      // 但假 memory 服务的 add 能直接写任意字段。把 cls 内联进 item，写库时一并落盘。
+      // v1 不传这个回调，行为不变（仍靠 add 之后的 patchClsWithRetry 补）。
+      if (cls && typeof opts.writeClsInline === 'function') {
+        try { opts.writeClsInline(next, cls) } catch { /* 内联失败就退回老路 */ }
+      }
       // 重要度没给的，用时效建议值（这个字段插件认）
       if (next.importance === undefined || next.importance === null) {
         next.importance = fresh.suggestImportance

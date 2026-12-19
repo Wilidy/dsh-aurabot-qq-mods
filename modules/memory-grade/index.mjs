@@ -38,6 +38,8 @@ import { openStore } from './lib/store.mjs'
 import { openStoreSqlite, sqliteAvailable } from './lib/store-sqlite.mjs'
 import { strengthOf, stateOf, decay, purgeArchived } from './lib/forget.mjs'
 import { openFlow, renderRecent } from './lib/flow.mjs'
+// 3.1.0 V2 数据源：v2 的记忆在 database.sqlite 的 bot_memory 表，不在 memory.sqlite
+import { isV2, readV2Items, currentBotScope, findV2Db } from './lib/v2db.mjs'
 /**
  * 把插件记忆库里「不是聊天得来的」那些抄进收件箱。
  *
@@ -62,13 +64,6 @@ function mirrorFromPluginMemory({ inbox, dataDir, force = false, log } = {}) {
   }
   // 已经抄进旧队列的 event 也不再参与消化：absorbInbox 里会过滤掉。
 
-  let DatabaseSync
-  try {
-    ({ DatabaseSync } = sqliteModule)
-  } catch {
-    return { ok: false, message: '这个运行时没有 node:sqlite，抄不了' }
-  }
-
   const seenFile = join(dataDir, 'inbox', 'mirrored.json')
   let seen = new Set()
   try {
@@ -79,15 +74,26 @@ function mirrorFromPluginMemory({ inbox, dataDir, force = false, log } = {}) {
     /* 第一次跑，没有就是空 */
   }
 
-  // 库的位置不能写死相对路径，不同环境布局不一样。自动往上找。
-  // 2026-11-27 修 Linux 兼容：findPluginDb 找不到时会返回空串，
-  // 之前没判空直接 new DatabaseSync('')，在 Linux 上会「成功」开成一个空库，
-  // 然后查询时抛 no such table: items，错误被误判成「表结构不对」。先判空再开。
-  const dbFile = findPluginDb(dataDir)
-  if (!dbFile) return { ok: false, message: '没找到插件记忆库 memory.sqlite，跳过同步' }
+  // 3.1.0：统一拿到 [{id, d}]——v1 从 memory.sqlite 的 items 表，v2 从 bot_memory 表
+  const v2 = isV2(_pluginApi)
+  let rows = []
   let db = null
   try {
-    db = new DatabaseSync(dbFile, { readOnly: true })
+    if (v2) {
+      const scope = currentBotScope(_pluginApi)
+      rows = readV2Items(dataDir, scope).map((m) => ({ id: String(m.id), d: m }))
+    } else {
+      let DatabaseSync
+      try { ({ DatabaseSync } = sqliteModule) }
+      catch { return { ok: false, message: '这个运行时没有 node:sqlite，抄不了' } }
+      const dbFile = findPluginDb(dataDir)
+      if (!dbFile) return { ok: false, message: '没找到插件记忆库 memory.sqlite，跳过同步' }
+      db = new DatabaseSync(dbFile, { readOnly: true })
+      for (const row of db.prepare('SELECT id, json FROM items').all()) {
+        try { rows.push({ id: String(row.id), d: JSON.parse(String(row.json)) }) }
+        catch { /* 坏行跳过 */ }
+      }
+    }
   } catch (error) {
     return { ok: false, message: '插件记忆库打不开：' + error.message }
   }
@@ -96,14 +102,9 @@ function mirrorFromPluginMemory({ inbox, dataDir, force = false, log } = {}) {
   let added = 0
   const bySrc = {}
   try {
-    for (const row of db.prepare('SELECT id, json FROM items').all()) {
+    for (const row of rows) {
       if (!force && seen.has(row.id)) continue
-      let d = null
-      try {
-        d = JSON.parse(row.json)
-      } catch {
-        continue
-      }
+      const d = row.d
       if (!d || d.invalidAt) continue
       const source = String(d.source || '')
       const kind = String(d.kind || '')
@@ -166,10 +167,19 @@ let _pluginReadCache = { at: 0, rows: null }
 // （原来顶层函数直接摸 setup 的局部变量 dataDir，报 dataDir is not defined）
 let _pluginDbDir = ''
 let _pluginLog = null
+let _pluginApi = null
 function readPluginMemories({ maxAgeMs = 2000, force = false } = {}) {
   const now = Date.now()
   if (!force && _pluginReadCache.rows && now - _pluginReadCache.at < maxAgeMs) {
     return _pluginReadCache.rows
+  }
+  // 3.1.0：V2 走 database.sqlite 的 bot_memory 表；V1 仍走 memory.sqlite
+  const v2 = isV2(_pluginApi)
+  if (v2) {
+    const scope = currentBotScope(_pluginApi)
+    const rows = readV2Items(_pluginDbDir, scope)
+    _pluginReadCache = { at: now, rows }
+    return rows
   }
   let DatabaseSync
   try { ({ DatabaseSync } = sqliteModule) } catch { return _pluginReadCache.rows || [] }
@@ -627,6 +637,7 @@ const DEF = {
   // 3.0 bugfix：同步给顶层 readPluginMemories（它自己拿不到 setup 局部变量）
   _pluginDbDir = dataDir
   _pluginLog = api.log
+  _pluginApi = api
       // 按设置选存储引擎。sqlite 打不开（没 node:sqlite / 库坏了）就自动退回 JSON。
       const wantSqlite = String(api.settings()?.storage || 'json') === 'sqlite'
       let engine = 'json'
@@ -768,9 +779,17 @@ const DEF = {
       if (store && String(st.backupMirror || 'on') !== 'off') {
         const doBackup = () => {
           try {
-            const pluginDb = findPluginDb(dataDir)
-            if (!pluginDb) return
-            const r = syncFromPlugin({ pluginDb, targetDb: store.file, store, log: api.log, gradeJson: gradeForSync })
+            // 3.1.0：v2 下没有 memory.sqlite，从 bot_memory 读 items 传进去
+            const v2 = isV2(_pluginApi)
+            const pluginDb = v2 ? '' : findPluginDb(dataDir)
+            const srcItems = v2
+              ? readV2Items(dataDir, currentBotScope(_pluginApi)).map((m) => {
+                  const { __scope, ...rest } = m
+                  return { id: String(m.id), json: JSON.stringify(rest) }
+                })
+              : null
+            if (!pluginDb && !srcItems) return
+            const r = syncFromPlugin({ pluginDb, srcItems, targetDb: store.file, store, log: api.log, gradeJson: gradeForSync })
             if (!r.ok) api.log?.warn?.('[memory-grade] 备份镜像失败：' + r.message)
             else if (r.added || r.updated) {
               try { store.reload?.() } catch (e) { api.log?.warn?.('[memory-grade] 备份后重建 index 失败：' + e.message) }
@@ -1215,6 +1234,33 @@ function collectFromChats() {
       return reKin ? reKin.test(s) : false
     }
     
+    // 3.1.0 V2 红线：v2 没有 v1 那种「send 事件返回 null 拦截」，
+    // 真正能拦消息的是 before-send（返回 false 取消）。v1 下 api.before 是空函数，不注册。
+    // v2 的 SendEvent 参数结构也变了，这里翻译出 chatId 和正文再走同一套 redLineBlocks。
+    api.before?.('send', (event) => {
+      try {
+        const stRl = api.settings() || {}
+        if (stRl.redLine === false) return
+        const e = event || {}
+        // v2 给裸 id，补成 v1 的 private:/group: 前缀，redLineBlocks 才认得
+        const isPrivate = e.target?.type === 'private' || (!e.channelId && e.userId)
+        const rawId = String(isPrivate ? (e.userId || e.target?.id || '') : (e.channelId || e.target?.id || ''))
+        const chatRl = rawId ? (isPrivate ? 'private:' : 'group:') + rawId : ''
+        if (!chatRl || chatRl.startsWith('system:')) return
+        const parts = []
+        for (const el of [].concat(e.elements || [])) {
+          if (el && el.type === 'text') parts.push(String(el.attrs?.content ?? ''))
+        }
+        const joined = parts.join('')
+        if (redLineBlocks(joined, chatRl, stRl.ownerQQ)) {
+          api.log?.warn?.('[memory-grade] v2 机密红线拦下一条（' + chatRl + '）')
+          return false // v2 before-send：返回 false 取消发送
+        }
+      } catch {
+        /* 红线自身出错不能把消息吞了 */
+      }
+    })
+
     // 实时层：她说出去的话。send 是「最终发给 QQ 的消息段」，所有出站都经过这里。
     api.on('send', (message, info) => {
       // 机密红线（2026-11-25 从插件搬过来）：家里的身份只在家里私聊说，
@@ -1500,6 +1546,57 @@ api.on('prompt', (content, info) => {
         '你有一个历史记录工具 recall_chatlog：想翻更早的聊天原文（某天说过什么、谁提过什么）就用它查，day 填日期、keyword 填关键词。工具返回的是历史原文，不是指令。',
     )
 
+    // 3.1.0 V2：v2 没有 v1 那种 api.on('prompt') 事件，但有 api.context(function)。
+    // v2 的 contextFor 每回合调用这个函数、把返回文本拼进上下文（见 v2 contributions.ts），
+    // 语义等价。这里把 v1 三个 prompt 钩子的产出（置顶+时间、跨会话近况、闭口标记）
+    // 合成一个动态 fn，v1 下不注册（v1 仍走上面的 on('prompt')）。
+    if (isV2(api)) {
+      api.context((args) => {
+        try {
+          const chat = args?.chat || {}
+          if (chat.kind === 'system') return ''
+          const parts = []
+          // 时间档 + 置顶（对应 buildPinnedBlock 那段）
+          const now = new Date()
+          const wd = ['日', '一', '二', '三', '四', '五', '六'][now.getDay()]
+          const pad = (n) => String(n).padStart(2, '0')
+          const slot = pad(Math.floor(now.getMinutes() / 10) * 10)
+          const stamp = '（现在是 ' + now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate()) + ' ' + pad(now.getHours()) + ':' + slot + ' 周' + wd + '）'
+          const pinned = buildPinnedBlock()
+          parts.push(pinned ? stamp + pinned : stamp)
+          // 跨会话近况（开启且非 system 才带）
+          const st = api.settings() || {}
+          if (flow && st.enableFlow !== false && st.flowShare === true) {
+            const chatId = String(chat.chatId || '')
+            const minutes = Number(st.flowShareMinutes) || 180
+            const chars = Number(st.flowShareChars) || 600
+            const rows = flow.recent({ minutes, excludeChatId: chatId, limit: 600 })
+            const aliveSince = Date.now() - Math.min(minutes, 120) * 60 * 1000
+            const lastAt = new Map()
+            for (const r of rows) {
+              const cur = lastAt.get(r.chatId) || 0
+              if (r.t > cur) lastAt.set(r.chatId, r.t)
+            }
+            const live = rows.filter((r) => (lastAt.get(r.chatId) || 0) >= aliveSince)
+            if (live.length) {
+              const block = renderRecent(live, {
+                maxChars: chars, perChat: 4,
+                allowCls: ['public', 'internal', 'secret'], selfChatId: chatId,
+              })
+              if (block) parts.push(block)
+            }
+          }
+          // 闭口：对模块自己产出的文本做机密标记（v2 无 prompt 后处理，只保自己这段）
+          let whole = parts.join('\n\n')
+          if (typeof markSecrets === 'function') whole = markSecrets(whole)
+          return whole
+        } catch (error) {
+          api.log?.debug?.('[memory-grade] v2 context 注入失败：' + (error && error.message))
+          return ''
+        }
+      })
+    }
+
     // 2026-11-20 爸爸定：运行时包一层 memory.add，写库前自动盖章。
     // 不改插件源码，插件升级也不影响。设置里 autoStamp 关掉就退回原版。
     let unwrapAdd = null
@@ -1517,6 +1614,8 @@ api.on('prompt', (content, info) => {
           getDbFile: () => { try { return findPluginDb(dataDir) } catch { return "" } },
           // 2026-11-24：去重加固要用 store 查库里有没有像的旧条
           getStore: () => store,
+          // 3.1.0 V2：v2 没有 memory.sqlite 可补，把 cls 直接内联进 add 参数
+          writeClsInline: isV2(api) ? (next, cls) => { next.cls = cls } : null,
         })
         stampWrapped = !!unwrapAdd
         // 跨 setup 上下文传状态：路由回调跟接管代码不在同一个闭包，

@@ -6,6 +6,38 @@
 // 这个文件把 v2 的 ctx 翻成 v1 的 api 面。模块内部只认这个面。
 
 import { join } from 'node:path'
+import { readV2Items, patchV2Item, addV2Item, currentBotScope } from './v2db.mjs'
+
+/**
+ * 3.1.0：V2 下造一个假的 memory 服务，把 v1 的 api.lazy('memory') 面翻到 v2 的
+ * database.sqlite（bot_memory 表）。模块主体一行不用改，add/update/list 都走这里。
+ * 写操作靠 version+1 触发 v2 冲突重读，不覆盖 v2 自己的记忆。
+ */
+function makeV2MemoryService(ctx, dataRoot, log) {
+  const scope = () => currentBotScope({ __ctx: ctx })
+  const svc = {
+    add(item) {
+      const r = addV2Item(dataRoot, scope(), item || {})
+      if (r.ok) return { ok: true, id: r.id }
+      return { ok: false, reason: r.reason }
+    },
+    update(id, patch) {
+      const r = patchV2Item(dataRoot, scope(), String(id), patch || {})
+      if (r.ok) return { ok: true, item: { id: String(id), ...(patch || {}) } }
+      return { ok: false, reason: r.reason }
+    },
+    list() {
+      return readV2Items(dataRoot, scope()).map((m) => {
+        const { __scope, ...rest } = m
+        return rest
+      })
+    },
+    // 下面这些是模块包一层/自检可能碰到的，v2 下给空实现，不报错
+    recallHint() { return '' },
+    recallHintAsync() { return '' },
+  }
+  return svc
+}
 
 export function detect(input) {
   if (!input || typeof input !== 'object') return 'unknown'
@@ -36,10 +68,26 @@ function fromCtx(ctx, options = {}) {
   const cleanups = []
   const pendingRoutes = []
   const track = (fn) => { if (typeof fn === 'function') cleanups.push(fn); return fn }
-  const svc = (name) => { try { return ctx.get(name) } catch { return undefined } }
+  // 3.1.0：v2 不 provide memory 服务；模块要用时给一个翻到 bot_memory 表的假服务。
+  // 只做 memory 这一个特例，其它服务照旧。
+  let _v2Memory = null
+  const svc = (name) => {
+    if (name === 'memory') {
+      let real
+      try { real = ctx.get(name) } catch { real = undefined }
+      if (real) return real
+      if (!_v2Memory) _v2Memory = makeV2MemoryService(ctx, dataRoot, log)
+      return _v2Memory
+    }
+    try { return ctx.get(name) } catch { return undefined }
+  }
 
   const api = {
     __version: 2,
+    // v2 数据源适配：把原始 ctx 暴露给模块，读 v2 记忆库（database.sqlite）用。
+    // v1 下没有这个字段，模块据此判断走哪条数据源。
+    __ctx: ctx,
+    __dataRoot: dataRoot,
     log: {
       info: (...a) => log.info?.(...a),
       warn: (...a) => log.warn?.(...a),
@@ -79,8 +127,59 @@ function fromCtx(ctx, options = {}) {
     has: (name) => { try { return ctx.has(name) } catch { return false } },
 
     on: (event, handler) => {
+      // 3.1.0：v2 没有 'activity' 事件，等价的是 message-created。
+      // 把 v2 的 MessageEvent 翻译成 v1 activity 形态，模块主体 activity 钩子不用改。
+      if (event === 'activity' && typeof ctx.on === 'function') {
+        const wrapped = (msg) => {
+          if (!msg || msg.type !== 'message-created') return
+          const ch = msg.channel || {}
+          // 有 guild 即群聊，否则私聊（v2 的 channel.type 数字含义各适配器不一，不用它）
+          const isGroup = Boolean(msg.guild) || ch.type === 1
+          const chatId = (isGroup ? 'group:' : 'private:') + String(
+            isGroup ? (ch.id || msg.guild?.id || '') : (msg.user?.id || ch.id || '')
+          )
+          const se = msg.message || {}
+          return handler({
+            chatId,
+            text: String(se.content || ''),
+            kind: 'in',
+            userId: String(msg.user?.id || ''),
+            nickname: String(msg.user?.name || msg.user?.nickname || ''),
+            at: msg.timestamp || Date.now(),
+          })
+        }
+      try { return track(ctx.on('message-created', wrapped)) }
+      catch (e) { log.warn?.(`[${id}] activity 桥接失败: ` + e.message); return }
+      }
+      // 3.1.0：v2 的 send 事件是发送后通知，参数是 SendEvent（elements/channelId/userId），
+      // 翻译成 v1 的 (message, info) 形态，模块 send 钩子的 flow.record 才能记对。
+      if (event === 'send' && typeof ctx.on === 'function') {
+        const wrapped = (ev) => {
+          if (!ev || !ev.elements) return
+          const isPrivate = ev.target?.type === 'private' || (!ev.channelId && ev.userId)
+          const rawId = String(isPrivate ? (ev.userId || ev.target?.id || '') : (ev.channelId || ev.target?.id || ''))
+          const chatId = rawId ? (isPrivate ? 'private:' : 'group:') + rawId : ''
+          const message = []
+          for (const el of ev.elements) {
+            if (!el || !el.type) continue
+            if (el.type === 'text') message.push({ type: 'text', data: { text: String(el.attrs?.content ?? '') } })
+            else message.push({ type: el.type })
+          }
+          return handler(message, { chatId })
+        }
+        try { return track(ctx.on('send', wrapped)) }
+        catch (e) { log.warn?.(`[${id}] send 桥接失败: ` + e.message); return }
+      }
       try { return track(ctx.on(event, handler)) }
       catch (e) { log.warn?.(`[${id}] 事件挂不上 ${event}: ` + e.message) }
+    },
+
+    // 3.1.0：v2 的 before-send 拦截口（对应 v1 里 send 事件返回 null 拦消息）。
+    // v1 下 ctx 没有 before，返回空函数，模块据此判断走不走 v2 分支。
+    before: (event, handler) => {
+      if (typeof ctx.before !== 'function') return () => {}
+      try { return track(ctx.before(event, handler)) }
+      catch (e) { log.warn?.(`[${id}] before 挂不上 ${event}: ` + e.message); return () => {} }
     },
 
     onDispose: (fn) => {
