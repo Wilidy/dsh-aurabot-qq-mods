@@ -196,10 +196,19 @@ export function syncFromPlugin({ pluginDb, targetDb, store, log, gradeJson, srcI
 
   try {
     // 先把插件那边的东西全读出来（读的时候还开着源连接）
+    // 2026-12-21 修：v1 路径（传 pluginDb、没传 srcItems）时，srcRows 为空，
+    // 原来这里只读 srcRows 导致 items 恒为空、同步空转（3.1.0 改造时丢了从 src 读 items 这步）。
+    // 没有 srcRows 但有 src 连接时，从插件库的 items 表读出来，跟 JSON 分支一致。
     const srcItems = []
     try {
-      for (const r of (srcRows || [])) {
-        srcItems.push({ id: String(r.id), json: String(r.json) })
+      if (srcRows) {
+        for (const r of srcRows) {
+          srcItems.push({ id: String(r.id), json: String(r.json) })
+        }
+      } else if (src) {
+        for (const r of src.prepare('SELECT id, json FROM items').all()) {
+          srcItems.push({ id: String(r.id), json: String(r.json) })
+        }
       }
     } catch (error) {
       return { ok: false, added: 0, updated: 0, total: 0, message: '读插件 items 失败：' + error.message }
