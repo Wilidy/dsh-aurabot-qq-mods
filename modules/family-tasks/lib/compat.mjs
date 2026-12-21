@@ -124,34 +124,42 @@ function fromCtx(ctx, options = {}) {
     route: (path, handler, opts) => { pendingRoutes.push([path, handler, opts]) },
 
     // ── 发消息 ────────────────────────────────────────────
+    // v2 的发送接口挂在 ctx.chat（ChatFacade）上；v1 直接给 ctx。
+    // 优先 ctx.chat.*，再退回 ctx.*，都保留以避免破坏 v1/v2 早期版本。
     send: (room, text, options) => {
       const r = String(room || '')
       try {
+        if (typeof ctx.chat?.deliver === 'function') return ctx.chat.deliver(r, String(text ?? ''), options)
         if (typeof ctx.deliver === 'function') return ctx.deliver(r, String(text ?? ''), options)
+        if (typeof ctx.chat?.sendText === 'function') return ctx.chat.sendText(r, String(text ?? ''))
         if (typeof ctx.sendText === 'function') return ctx.sendText(r, String(text ?? ''))
         return Promise.reject(new Error('v2 没有发送接口'))
       } catch (e) { return Promise.reject(e) }
     },
     sendText: (room, text, ...rest) => {
       try {
+        if (typeof ctx.chat?.sendText === 'function') return ctx.chat.sendText(String(room || ''), String(text ?? ''), ...rest)
         if (typeof ctx.sendText === 'function') return ctx.sendText(String(room || ''), String(text ?? ''), ...rest)
         return api.send(room, text)
       } catch (e) { return Promise.reject(e) }
     },
     sendSegments: (room, elements, ...rest) => {
       try {
+        if (typeof ctx.chat?.sendSegments === 'function') return ctx.chat.sendSegments(String(room || ''), elements, ...rest)
         if (typeof ctx.sendSegments === 'function') return ctx.sendSegments(String(room || ''), elements, ...rest)
         return Promise.reject(new Error('v2 没有 sendSegments'))
       } catch (e) { return Promise.reject(e) }
     },
     sendImage: (room, file, ...rest) => {
       try {
+        if (typeof ctx.chat?.sendImage === 'function') return ctx.chat.sendImage(String(room || ''), file, ...rest)
         if (typeof ctx.sendImage === 'function') return ctx.sendImage(String(room || ''), file, ...rest)
         return Promise.reject(new Error('v2 没有 sendImage'))
       } catch (e) { return Promise.reject(e) }
     },
     sendFile: (room, file, name) => {
       try {
+        if (typeof ctx.chat?.sendFile === 'function') return ctx.chat.sendFile(String(room || ''), file, name)
         if (typeof ctx.sendFile === 'function') return ctx.sendFile(String(room || ''), file, name)
         return Promise.reject(new Error('v2 没有 sendFile'))
       } catch (e) { return Promise.reject(e) }
@@ -159,6 +167,7 @@ function fromCtx(ctx, options = {}) {
     // 语音：v2 没单独口子，降级成发文件
     sendVoiceFile: (room, file, name) => {
       try {
+        if (typeof ctx.chat?.sendFile === 'function') return ctx.chat.sendFile(String(room || ''), file, name)
         if (typeof ctx.sendFile === 'function') return ctx.sendFile(String(room || ''), file, name)
         return Promise.reject(new Error('v2 没有语音发送接口'))
       } catch (e) { return Promise.reject(e) }

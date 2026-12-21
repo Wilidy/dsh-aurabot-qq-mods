@@ -23,7 +23,7 @@ const ID = 'family-tasks'
 const DEF = {
   id: ID,
   name: '家人代办',
-  version: '1.1.0',
+  version: '1.2.0',
   api: 1,
   description: '在不改变私聊权限的情况下，把设置的家人 QQ 吩咐给大肥鱼的任务转交给主人私聊来做。主人点头后，做完向家人 QQ 反馈结果。带本地技术日志，重复活干之前能先过一遍口径和坑。',
   panel: 'panel.js',
