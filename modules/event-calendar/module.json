@@ -1,0 +1,26 @@
+{
+  "id": "event-calendar",
+  "name": "事件日历",
+  "version": "1.0.4",
+  "description": "每天播报积极意义的节日与纪念日，支持自定义特殊日子（年-月-日循环）、多群/私聊发送、一键配图文（Aurabot默认/自带key）。兼容 Aurabot v1/v2。",
+  "category": "manage",
+  "tags": [
+    "日历",
+    "纪念日",
+    "播报",
+    "V1V2"
+  ],
+  "platforms": [
+    "qq"
+  ],
+  "author": "Wilidy",
+  "license": "MIT",
+  "api": 1,
+  "minPluginVersion": "1.2.0",
+  "requires": [],
+  "capabilities": [
+    "filesystem",
+    "plugin-config",
+    "plugin-internals"
+  ]
+}
